@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+# 一键入口：首次自动初始化，之后直接跑四路检测
+set -euo pipefail
+cd "$(dirname "$0")"
+if [ ! -x .venv/bin/python ]; then
+  echo "首次运行，先初始化依赖 ..."
+  ./setup.sh
+fi
+exec ./run_detect.py "$@"

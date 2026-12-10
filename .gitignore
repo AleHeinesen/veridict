@@ -1,0 +1,10 @@
+.venv/
+reports/
+runs/
+.env
+__pycache__/
+*.pyc
+.DS_Store
+tools/ccfingerprint/node_modules/
+tools/*/src/*.egg-info/
+tools/*/*.egg-info/

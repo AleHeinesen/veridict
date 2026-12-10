@@ -1,0 +1,27 @@
+Veridict · 四路交叉的中转站模型验判
+====================
+
+本仓库自带的代码（run_detect.py / adapters/ / tests/ / 脚本）采用 MIT 许可。
+
+tools/ 下的三个上游项目按各自许可分发，未作修改：
+
+1. hlwy-ai-checker
+   https://github.com/hanlinwenyuan/hlwy-ai-checker
+   License: LGPL-2.1
+   仅使用其 baselines/*.json 与 hlwy-ai-checker.html 中公开的算法
+   （adapters/hlwy_fingerprint.py 为等价重实现，非逐字拷贝代码）。
+
+2. ccfingerprint
+   https://github.com/HoneyMeta/ccfingerprint
+   License: MIT
+
+3. veridrop
+   https://github.com/canarybyte/veridrop
+   License: AGPL-3.0-or-later
+   本仓库以子进程方式调用其 CLI，未修改其源码。若再分发，须保留
+   AGPL 许可与源码可得性。
+
+另外通过 PyPI 使用 lmfpd（Dubias / lm-detector，MIT）：
+   https://github.com/Ikaleio/lm-detector
+
+上游更新方式：删除对应 tools/<name> 目录后，用 README 中的地址重新 clone 即可。
