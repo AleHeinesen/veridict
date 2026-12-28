@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 一键入口：首次自动初始化，之后直接跑四路检测
+# 一键入口：首次自动初始化，之后直接跑两路检测
 set -euo pipefail
 cd "$(dirname "$0")"
 if [ ! -x .venv/bin/python ]; then

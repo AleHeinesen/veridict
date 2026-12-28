@@ -1,19 +1,22 @@
 import fs from 'fs';
 import path from 'path';
 import { loadDataset } from './init.js';
-import { runProbe, probeParams, printDrift } from './probe.js';
+import { runProbe, probeParams, printDrift, failedProbe, failedProbeMessage } from './probe.js';
 import { verifyReport, verdictJson, renderVerdict } from './verify.js';
 import { compareReports, renderCompare } from './compare.js';
-import { appendHistory, historyRecord } from './history.js';
+import { appendHistory, historyRecord, vendorChangeLines } from './history.js';
+import { historyChangeHint } from './vendor-changes.js';
 import { renderHtml } from './html.js';
 import { runIq, scoreIq, renderIq, iqJson, iqHistoryRecord, appendIqHistory, randomSeed, IQ_LEVELS, requestExtras } from './iq.js';
+import { parseNotify, notifyRound } from './notify.js';
+import { BASELINE_DIR, badgeOf, LABEL as ANCHOR_LABEL, checkAndRecord, checkJson, currentAnchor, lineFile, loadLine, renderCheck, validName } from './baseline.js';
 
 // `ccfp run --config ccfp.config.json`: probe several endpoints in one go (optionally against an
 // official endpoint probed in the same run), write one report per endpoint plus a comparison,
 // append to a history file and flag endpoints that changed since the previous run.
 // `ccfp watch` is the same thing on a timer.
 
-const SHARED = ['lang', 'quick', 'runs', 'canary', 'concurrency', 'timeout', 'maxTokens', 'temperature', 'api', 'apiKeyEnv', 'model', 'baseUrl', 'baseline', 'iq'];
+const SHARED = ['lang', 'quick', 'runs', 'canary', 'concurrency', 'timeout', 'maxTokens', 'temperature', 'api', 'apiKeyEnv', 'model', 'baseUrl', 'baseline', 'iq', 'audio', 'anchor'];
 const SECRET_KEYS = /^(api[-_]?key|key|token|authorization|secret)$/i;
 
 const camel = (k) => k.replace(/[-_]([a-z])/g, (_, c) => c.toUpperCase());
@@ -36,6 +39,8 @@ export function loadConfig(raw) {
     const bad = Object.keys(obj || {}).find((k) => SECRET_KEYS.test(k));
     if (bad) return { error: `config ${where}: "${bad}" — never put API keys in the config file; name the environment variable with "apiKeyEnv" instead` };
   }
+  const notify = parseNotify(cfg.notify);
+  if (notify.error) return { error: notify.error };
   const shared = Object.fromEntries(SHARED.filter((k) => cfg[k] !== undefined).map((k) => [k, cfg[k]]));
   const names = new Set();
   const endpoints = [];
@@ -52,6 +57,7 @@ export function loadConfig(raw) {
     names.add(ep.name);
     if (!ep.baseUrl || !ep.model) return { error: `config endpoints[${i}] (${ep.name}): "baseUrl" and "model" are required` };
     if (ep.iq && typeof ep.iq === 'object' && ep.iq.level && !IQ_LEVELS.includes(ep.iq.level)) return { error: `config endpoints[${i}] (${ep.name}): iq.level must be one of ${IQ_LEVELS.join(', ')}` };
+    if (ep.anchor != null && !validName(ep.anchor)) return { error: `config endpoints[${i}] (${ep.name}): "anchor" must be the name of an anchor made with ccfp baseline pin` };
     endpoints.push(ep);
   }
   // an endpoint used as another one's baseline is probed first
@@ -68,14 +74,16 @@ export function loadConfig(raw) {
     lang: cfg.lang || 'zh',
     outDir: cfg.outDir || 'ccfp-runs',
     history: cfg.history === false ? null : cfg.history || null,
+    baselineDir: cfg.baselineDir || BASELINE_DIR,
     html: cfg.html !== false,
     failUnder: cfg.failUnder,
-    failOnDrift: !!cfg.failOnDrift
+    failOnDrift: !!cfg.failOnDrift,
+    notify: notify.sinks
   };
   return { settings, endpoints };
 }
 
-export async function runOnce(raw, { configDir = '.', env = process.env, fetchImpl, log = () => {}, overrides = {} } = {}) {
+export async function runOnce(raw, { configDir = '.', env = process.env, fetchImpl, log = () => {}, overrides = {}, changes } = {}) {
   const loaded = loadConfig(raw);
   if (loaded.error) return { error: loaded.error };
   const settings = { ...loaded.settings, ...Object.fromEntries(Object.entries(overrides).filter(([, v]) => v !== undefined)) };
@@ -100,6 +108,13 @@ export async function runOnce(raw, { configDir = '.', env = process.env, fetchIm
     }
     log(`→ ${ep.name} (${params.protocol} ${params.model})`);
     const report = await runProbe({ ...params, fetchImpl, retries: ep.retries });
+    const failed = failedProbe(report);
+    if (failed) {
+      const error = failedProbeMessage(failed, params.protocol, params.lang).replace(/\n/g, ' ');
+      results.push({ name: ep.name, error });
+      log(`✗ ${ep.name}: ${error}`);
+      continue;
+    }
     reports.set(ep.name, report);
     let baseline = null;
     if (ep.baseline) {
@@ -111,7 +126,8 @@ export async function runOnce(raw, { configDir = '.', env = process.env, fetchIm
     const v = verifyReport(report, dataset, { baseline });
     const base = path.join(outDir, slug(ep.name));
     fs.writeFileSync(`${base}.json`, JSON.stringify(report, null, 2), 'utf-8');
-    const { drift } = appendHistory(historyFile, historyRecord(report, v, { name: ep.name, reportPath: `${base}.json` }));
+    const record = historyRecord(report, v, { name: ep.name, reportPath: `${base}.json` });
+    const { drift, previous } = appendHistory(historyFile, record);
     v.drift = drift;
     const md = renderVerdict(v, dataset);
     fs.writeFileSync(`${base}.md`, md, 'utf-8');
@@ -142,6 +158,7 @@ export async function runOnce(raw, { configDir = '.', env = process.env, fetchIm
         longOutput: !!o.longOutput,
         reasoningEffort: o.reasoningEffort,
         thinkingBudget: o.thinkingBudget,
+        effortCheck: !!o.effortCheck && ['high', 'xhigh', 'max'].includes(o.reasoningEffort),
         maxTokens: o.maxTokens,
         fetchImpl,
         retries: ep.retries
@@ -158,6 +175,29 @@ export async function runOnce(raw, { configDir = '.', env = process.env, fetchIm
       entry.iq = iv;
       entry.drift = [...drift, ...iqDrift];
     }
+    if (ep.anchor) {
+      // the anchor decides protocol, level, effort …; a failed check must not lose the rest of the run
+      try {
+        const dir = at(settings.baselineDir);
+        const line = loadLine(lineFile(dir, ep.anchor));
+        if (!line) throw new Error(`no anchor "${ep.anchor}" in ${dir}`);
+        const want = currentAnchor(line).params.protocol;
+        if (want !== params.protocol) throw new Error(`the anchor uses --api ${want}, this endpoint ${params.protocol}`);
+        const res = await checkAndRecord({ dir, name: ep.anchor, subject: { baseUrl: params.baseUrl, model: params.model, apiKey: params.apiKey, concurrency: params.concurrency, timeoutMs: Math.max(300000, params.timeoutMs), retries: ep.retries, fetchImpl } });
+        const amd = renderCheck(res, { name: ep.anchor });
+        fs.writeFileSync(`${base}.anchor.md`, amd, 'utf-8');
+        if (settings.html) fs.writeFileSync(`${base}.anchor.html`, renderHtml(amd, { title: `ccfp baseline · ${ep.name}`, badge: badgeOf(res.verdict) }), 'utf-8');
+        log(`  anchor ${ep.anchor}: ${res.verdict}`);
+        entry.anchor = res;
+        entry.anchorName = ep.anchor;
+        if (res.level) entry.drift = [...entry.drift, { kind: 'anchor', strong: res.level === 2, message: `锚点对比 ${ep.anchor}：${ANCHOR_LABEL[res.verdict]}，详见 ${slug(ep.name)}.anchor.md / anchor check, see ${slug(ep.name)}.anchor.md` }];
+      } catch (e) {
+        entry.anchorError = e.message;
+        log(`  anchor skipped: ${e.message}`);
+      }
+    }
+    // the previous run plays the anchor; the anchor check above carries its own hint in <name>.anchor.md
+    entry.vendorChange = historyChangeHint(previous, record, entry.drift, changes);
     results.push(entry);
   }
 
@@ -179,10 +219,26 @@ export async function runOnce(raw, { configDir = '.', env = process.env, fetchIm
       }
       for (const r of withIq) for (const f of r.iq.flags) summary += `- ${r.name}: ${f.strong ? '**[强 / strong]** ' : ''}${f.message}\n`;
     }
+    const withAnchor = ok.filter((r) => r.anchor || r.anchorError);
+    if (withAnchor.length) {
+      summary += '\n## 锚点对比 / Anchor check\n';
+      summary += '| 端点 / endpoint | 锚点 / anchor | 结论 / verdict | 难题 本次 / hard, this check | 难题 锚点 / hard, anchor | token 比 / ratio | 第几次 / check no. |\n|---|---|---|---|---|---|---|\n';
+      for (const r of withAnchor) {
+        if (r.anchorError) {
+          summary += `| ${r.name} | - | 跳过 / skipped: ${r.anchorError.replace(/\|/g, '/').slice(0, 160)} | | | | |\n`;
+          continue;
+        }
+        const { anchor: a, record: c } = r.anchor;
+        summary += `| ${r.name} | ${a.id} | ${ANCHOR_LABEL[r.anchor.verdict]} | ${c.hard ? c.hard.join('/') : '-'} | ${a.summary.hard.join('/')} | ${c.ratio == null ? '-' : `${Math.round(c.ratio * 100)}%`} | ${r.anchor.checkNo} |\n`;
+      }
+    }
     const changed = ok.filter((r) => r.drift.length);
     if (changed.length) {
       summary += '\n## ⚠ 与上一次检测相比的变化 / Changed since the previous run\n';
-      for (const r of changed) for (const d of r.drift) summary += `- ${r.name}: ${d.strong ? '**[强 / strong]** ' : ''}${d.message}\n`;
+      for (const r of changed) {
+        for (const d of r.drift) summary += `- ${r.name}: ${d.strong ? '**[强 / strong]** ' : ''}${d.message}\n`;
+        if (r.vendorChange) summary += vendorChangeLines(r.vendorChange, `${r.name}: `).map((l) => `${l}\n`).join('');
+      }
     }
     const failed = results.filter((r) => r.error);
     if (failed.length) {
@@ -222,13 +278,13 @@ function resultJson(r) {
     at: r.at,
     out_dir: r.outDir,
     history: r.historyFile,
-    endpoints: r.results.map((x) => (x.error ? { name: x.name, error: x.error } : { name: x.name, file: x.file, ...verdictJson(x.verdict, r.dataset), ...(x.iq ? { iq: iqJson(x.iq) } : {}) }))
+    endpoints: r.results.map((x) => (x.error ? { name: x.name, error: x.error } : { name: x.name, file: x.file, ...verdictJson(x.verdict, r.dataset), ...(x.iq ? { iq: iqJson(x.iq) } : {}), ...(x.anchor ? { anchor: checkJson(x.anchor, { name: x.anchorName }) } : {}), vendor_change: x.vendorChange || null }))
   };
 }
 
 // ---------- CLI ----------
 
-function readConfig(file, lang) {
+export function readConfig(file, lang) {
   const en = lang === 'en';
   if (!file || !fs.existsSync(file)) {
     console.error(en ? `Error: config file not found "${file}". See "ccfp run --help" and the README for the format.` : `错误: 找不到配置文件 "${file}"，格式见 README。`);
@@ -262,6 +318,7 @@ export async function run(options, { watch = false } = {}) {
   };
 
   let last = null;
+  let undelivered = 0;
   for (let round = 1; round <= times; round++) {
     if (watch) console.error(`\n[${new Date().toISOString()}] ${en ? 'round' : '第'} ${round}${en ? '' : ' 轮'}`);
     const r = await runOnce(raw, { configDir, overrides, log: (m) => console.error(m) });
@@ -269,14 +326,20 @@ export async function run(options, { watch = false } = {}) {
       console.error(r.error);
       process.exit(1);
     }
-    for (const x of r.results) if (x.drift?.length) printDrift(x.drift, lang, `${x.name}: `);
+    for (const x of r.results) {
+      if (x.drift?.length) printDrift(x.drift, lang, `${x.name}: `);
+      if (x.vendorChange) for (const l of x.vendorChange.message.split('\n')) console.error(`  ${en ? '[vendor version change]' : '[厂商换版本]'} ${l}`);
+    }
     if (options.json) console.log(JSON.stringify(resultJson(r), null, 2));
     else if (r.summary) console.log('\n' + r.summary);
+    if (options.notify !== false && r.settings.notify.length) {
+      undelivered = (await notifyRound(r, r.settings.notify, { lang, log: (m) => console.error(m) })).failed;
+    }
     console.error(en ? `Reports, summary and history are in ${r.outDir}` : `报告、汇总和历史记录在 ${r.outDir}`);
     last = r;
     if (round < times) await new Promise((res) => setTimeout(res, every));
   }
-  if (last.errors) process.exitCode = 1;
+  if (last.errors || undelivered) process.exitCode = 1;
   if (last.belowThreshold || (last.settings.failOnDrift && last.drifted)) process.exitCode = 2;
   return last;
 }

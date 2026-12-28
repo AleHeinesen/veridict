@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 一次性初始化：Python venv + veridrop/lmfpd + ccfingerprint 的 node 依赖
+# 一次性初始化：Python venv + httpx/lmfpd + ccfingerprint 的 node 依赖
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -24,15 +24,15 @@ echo "使用 Python: $PYTHON ($("$PYTHON" -V 2>&1))"
 
 [ -d .venv ] || "$PYTHON" -m venv .venv
 ./.venv/bin/python -m pip install -q --upgrade pip
-./.venv/bin/python -m pip install -q -e tools/veridrop lmfpd
-echo "[1/2] Python 依赖就绪（veridrop / lmfpd）"
+./.venv/bin/python -m pip install -q httpx lmfpd
+echo "[1/2] Python 依赖就绪（httpx / lmfpd）"
 
 if command -v pnpm >/dev/null 2>&1; then
   ( cd tools/ccfingerprint && pnpm install --silent )
 elif command -v npm >/dev/null 2>&1; then
   ( cd tools/ccfingerprint && npm install --silent )
 else
-  echo "[2/2] 跳过：没找到 pnpm/npm。ccfingerprint 需要 Node 20+，其余三路不受影响"
+  echo "[2/2] 跳过：没找到 pnpm/npm。ccfingerprint 需要 Node 20+"
 fi
 command -v node >/dev/null 2>&1 && echo "[2/2] Node 依赖就绪（ccfingerprint）" || true
 
@@ -40,7 +40,7 @@ cat <<'MSG'
 
 初始化完成。试跑一条命令：
 
-  ./veridict --base-url https://your-relay.example.com --model claude-opus-5-5 \
+  ./veridict --base-url https://your-relay.example.com --model gpt-6.3-astra \
               --key sk-xxx
 
 先确认模型名可用（渠道多半有自定义后缀）：

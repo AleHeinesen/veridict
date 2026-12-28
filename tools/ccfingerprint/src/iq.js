@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import { endpointUrl, callModel, probeParams } from './probe.js';
@@ -466,6 +467,48 @@ export function gradeLongOutput(text) {
   return { reached, complete: reached >= LONG_N };
 }
 
+// ---------- generator identity ----------
+
+// Two reports are comparable only when the same seed yields the same tasks, worded and graded the same way.
+// This id is a hash of what the generator PRODUCES for 16 fixed seeds and of what the grader RETURNS for 10
+// reply shapes, so refactoring does not change it and a changed task, wording or grading rule does.
+// A grading change that only shows outside these shapes needs a manual IQ_VERSION bump.
+const GENERATOR_SEEDS = 16;
+const withCommas = (s) => String(s).replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+const GRADE_SHAPES = [
+  (a) => `ANSWER: ${a}`,
+  (a) => `Let me think step by step.\n\n**Final answer:** ${a}.`,
+  (a) => `推理过程略。\n答案：${a}。`,
+  (a) => `Some work\n${a}`,
+  (a) => `ANSWER: \\boxed{${a}}`,
+  (a) => `ANSWER: \`${String(a).toUpperCase()}\``,
+  (a) => `ANSWER: ${withCommas(a)}`,
+  (a) => `ANSWER: x${a}9`, // wrong on purpose
+  (a) => `ANSWER: ${a}\nANSWER: none`, // the last ANSWER line wins
+  () => ''
+];
+const generatorIds = new Map();
+
+// e.g. "1.dfa8716d3a9b"; one id per level, so a new task kind in "standard" leaves "quick" anchors comparable.
+export function generatorId(level = 'standard') {
+  if (generatorIds.has(level)) return generatorIds.get(level);
+  const h = crypto.createHash('sha256');
+  h.update(`ccfp-iq-generator\n${level}\n`);
+  h.update(JSON.stringify(SYSTEM));
+  for (let seed = 1; seed <= GENERATOR_SEEDS; seed++) {
+    for (const t of buildTasks(seed, level)) {
+      h.update(JSON.stringify([t.id, t.kind, t.level, t.grade, t.answer, taskPrompt(t, 'zh'), taskPrompt(t, 'en')]));
+      h.update(GRADE_SHAPES.map((f) => (gradeAnswer(t, f(t.answer)) ? 1 : 0)).join(''));
+      h.update('\n');
+    }
+  }
+  const hay = buildHaystack(1, 2000);
+  h.update(JSON.stringify([hay.prompt, hay.codes]));
+  const id = `${IQ_VERSION}.${h.digest('hex').slice(0, 12)}`;
+  generatorIds.set(level, id);
+  return id;
+}
+
 // ---------- calling the endpoint ----------
 
 // Claude models from 4.6 on take adaptive thinking; from 4.7 on the API rejects thinking.type "enabled" (400).
@@ -500,8 +543,20 @@ export function requestExtras(protocol, { reasoningEffort, thinkingBudget, model
     if (thinkingBudget) return { thinking: { type: 'enabled', budget_tokens: thinkingBudget } };
     return undefined;
   }
+  if (protocol === 'responses') {
+    if (thinkingBudget) throw new Error('--thinking-budget is not a Responses API parameter: use --reasoning-effort / Responses API 没有 --thinking-budget，请改用 --reasoning-effort');
+    return reasoningEffort ? { reasoning: { effort: reasoningEffort } } : undefined;
+  }
   if (reasoningEffort) return { reasoning_effort: reasoningEffort };
   return undefined;
+}
+
+// A reasoning-effort value the model's published list does not contain (e.g. "minimal" for GPT-6.3): the request is
+// still sent (relays and newer snapshots may accept it), with a warning.
+export function effortWarning(model, reasoningEffort, dataset = loadDataset()) {
+  const id = findIdentity(model, dataset);
+  if (!reasoningEffort || !id?.efforts || id.efforts.includes(reasoningEffort)) return null;
+  return `${id.label} 官方的 reasoning effort 只有 ${id.efforts.join(', ')}，${reasoningEffort} 仍会发送，但官方接口可能拒绝 / ${id.label} lists only ${id.efforts.join(', ')} as reasoning effort; "${reasoningEffort}" is sent anyway, the official API may reject it`;
 }
 
 async function pool(tasks, concurrency) {
@@ -533,8 +588,11 @@ export async function runIq(options) {
   const {
     baseUrl, model, apiKey, protocol = 'openai', lang = 'zh', level = 'standard', seed = randomSeed(), rounds = 1,
     context, longOutput = false, reasoningEffort, thinkingBudget, concurrency = 4, maxTokens, timeoutMs = 300000,
-    retries, fetchImpl, onProgress
+    retries, fetchImpl, onProgress, effortCheck = false
   } = options;
+  if (effortCheck && !EFFORT_CHECK_LEVELS.includes(reasoningEffort)) {
+    throw new Error(`--effort-check needs --reasoning-effort ${EFFORT_CHECK_LEVELS.join(', ')} / --effort-check 需要 --reasoning-effort 为 ${EFFORT_CHECK_LEVELS.join('、')}`);
+  }
   const url = endpointUrl(protocol, baseUrl, model);
   const system = SYSTEM[lang] || SYSTEM.en;
   const extra = requestExtras(protocol, { reasoningEffort, thinkingBudget, model });
@@ -543,7 +601,8 @@ export async function runIq(options) {
 
   const tasks = buildTasks(seed, level);
   const ctxTokens = context == null ? { quick: 8000, standard: 32000, full: 100000 }[level] ?? 32000 : context;
-  const total = tasks.length * rounds + (ctxTokens > 0 ? 1 : 0) + (longOutput ? 1 : 0);
+  const hardTasks = effortCheck ? tasks.filter((t) => t.level === 3) : [];
+  const total = tasks.length * rounds + (ctxTokens > 0 ? 1 : 0) + (longOutput ? 1 : 0) + hardTasks.length;
   let done = 0;
   const tick = () => onProgress && onProgress(++done, total);
 
@@ -574,6 +633,18 @@ export async function runIq(options) {
     longResult = { n: LONG_N, ...gradeLongOutput(answer), head: answer.slice(0, 200), meta: { ...trimMeta(meta), prompt_chars: system.length + LONG_PROMPT.length } };
   }
 
+  // the hard tasks once more at effort "low": an endpoint that honours the parameter reasons visibly less
+  let effortResult = null;
+  if (hardTasks.length) {
+    const lowExtra = requestExtras(protocol, { reasoningEffort: 'low', model });
+    const results = await pool(hardTasks.map((t) => async () => {
+      const { answer, meta } = await call(taskPrompt(t, lang), { extra: lowExtra });
+      tick();
+      return { id: t.id, pass: !meta.error && gradeAnswer(t, answer), meta: trimMeta(meta) };
+    }), concurrency);
+    effortResult = { effort: 'low', compared_with: reasoningEffort, results };
+  }
+
   let host = baseUrl;
   try {
     const u = new URL(url);
@@ -584,16 +655,34 @@ export async function runIq(options) {
     tool: 'ccfingerprint',
     kind: 'iq',
     iq_version: IQ_VERSION,
+    generator: generatorId(level),
     generated_at: new Date().toISOString(),
     seed,
     level,
     lang,
-    api: { protocol, endpoint: host, model, reasoning_effort: reasoningEffort || null, thinking_budget: thinkingBudget || null },
+    api: { protocol, endpoint: host, model, reasoning_effort: reasoningEffort || null, thinking_budget: thinkingBudget || null, max_tokens: maxTokens || null },
     tasks: tasks.map(({ id, kind, level: l, answer, grade }) => ({ id, kind, level: l, expected: answer, grade })),
     rounds: roundResults,
     context: contextResult,
-    long_output: longResult
+    long_output: longResult,
+    ...(effortResult ? { effort_check: effortResult } : {})
   };
+}
+
+const EFFORT_CHECK_LEVELS = ['high', 'xhigh', 'max'];
+
+// Reasoning tokens of the hard tasks at the requested effort vs the same tasks at "low".
+export function effortStats(report) {
+  const ec = report?.effort_check;
+  if (!ec?.results?.length) return null;
+  const main = new Map((report.rounds?.[0]?.results || []).map((r) => [r.id, r.meta?.reasoning_tokens]));
+  const pairs = ec.results
+    .filter((r) => !r.meta?.error && Number.isFinite(r.meta?.reasoning_tokens) && Number.isFinite(main.get(r.id)))
+    .map((r) => ({ high: main.get(r.id), low: r.meta.reasoning_tokens }));
+  const high = median(pairs.map((p) => p.high));
+  const low = median(pairs.map((p) => p.low));
+  const ratio = pairs.length ? (low > 0 ? high / low : high > 0 ? Infinity : 1) : null;
+  return { effort: ec.compared_with, pairs: pairs.length, high, low, ratio };
 }
 
 // ---------- scoring ----------
@@ -608,10 +697,10 @@ const median = (xs) => {
 // What the claimed model should manage. Light models (mini, nano, flash, haiku …) get no absolute
 // expectation: only a baseline or the endpoint's own history can show that they were downgraded.
 // `mini` must not match gemini or minimax
-const LIGHT = /((?<!ge)mini(?!max)|nano|lite|flash|haiku|hydrogen|small|tiny|instant|\b\d{1,2}b\b)/i;
+const LIGHT = /((?<!ge)mini(?!max)|nano|lite|flash|haiku|hydrogen|helium|small|tiny|instant|\b\d{1,2}b\b)/i;
 const FRONTIER = /(gpt-?[5-9]|\bo[134]\b|o[134]-|claude|opus|sonnet|fable|mythos|gemini-?(2\.5-pro|[3-9])|grok-?[4-9]|deepseek|qwen-?[3-9]|kimi-?k[2-9]|glm-?[4-9]|minimax-?m[3-9])/i;
-// Gemini 3 and later always think (the lite models default to minimal thinking).
-const REASONING = /(gpt-?[5-9](?!.*(chat|instant))|\bo[134]\b|o[134]-|thinking|reasoner|-r1\b|deepseek-r|gemini-?[3-9](?!.*lite))/i;
+// Gemini 3 and later (Helium included) always think (the lite models default to minimal thinking).
+const REASONING = /(gpt-?[5-9](?!.*(chat|instant))|\bo[134]\b|o[134]-|thinking|reasoner|-r1\b|deepseek-r|gemini-?([3-9]|helium)(?!.*lite))/i;
 
 export function modelClass(model) {
   const m = String(model || '');
@@ -667,6 +756,9 @@ function speedStats(report) {
 
 const pct = (x) => (x == null ? '-' : `${Math.round(x * 100)}%`);
 
+// Reports written before 2.10.0 carry no generator id: unknown, not different.
+const differentGenerator = (a, b) => !!(a?.generator && b?.generator && a.generator !== b.generator);
+
 export function scoreIq(report, { baseline } = {}) {
   const tasks = report.tasks;
   const rounds = report.rounds.map((r) => scoreRound(r, tasks));
@@ -717,6 +809,14 @@ export function scoreIq(report, { baseline } = {}) {
     }
   }
 
+  // 2b. does the endpoint honour reasoning effort? (--effort-check)
+  const effort = effortStats(report);
+  if (effort && effort.pairs >= 4 && effort.ratio < 1.2) {
+    const be = baseline ? effortStats(baseline) : null;
+    const strong = !!(be && be.pairs >= 4 && be.ratio >= 2);
+    flag('effort-ignored', strong, `${effort.effort} 与 low 的难题推理 token 中位数几乎相同（${effort.high} / ${effort.low}）：接口可能忽略了 reasoning effort${strong ? `（官方接口相差 ${be.ratio.toFixed(1)} 倍）` : ''} / median reasoning tokens on the hard tasks are about the same at ${effort.effort} and at low (${effort.high} / ${effort.low}): the endpoint may ignore reasoning effort${strong ? ` (the official API differs ${be.ratio.toFixed(1)}×)` : ''}`);
+  }
+
   // 3. context
   const ctx = report.context;
   let contextLost = null;
@@ -738,7 +838,8 @@ export function scoreIq(report, { baseline } = {}) {
   // 4. long output
   const lo = report.long_output;
   if (lo && !lo.meta?.error && !lo.complete) {
-    const capped = ['length', 'max_tokens'].includes(lo.meta?.finish_reason);
+    // chat completions "length", Anthropic "max_tokens", Gemini "MAX_TOKENS", Responses "max_output_tokens"
+    const capped = /^(length|max_tokens|max_output_tokens)$/i.test(String(lo.meta?.finish_reason || ''));
     if (capped) {
       flag('output', true, `要求输出 1..${lo.n}，在 ${lo.reached} 处因长度上限被截断（finish_reason=${lo.meta.finish_reason}，输出 ${lo.meta?.completion_tokens ?? '?'} token）：输出长度被限制 / asked for 1..${lo.n}, cut off at ${lo.reached} by a length limit (finish_reason=${lo.meta.finish_reason}, ${lo.meta?.completion_tokens ?? '?'} tokens): output length is capped`);
     } else {
@@ -801,6 +902,7 @@ export function scoreIq(report, { baseline } = {}) {
     const b = scoreIq(baseline);
     base = { score: b.score, l3: b.l3, reasoningMedian: b.reasoning.median, tps: b.speed.tokensPerSecond, sameSeed: baseline.seed === report.seed && baseline.level === report.level, model: baseline.api?.model };
     if (!base.sameSeed) flag('baseline-seed', false, `基准报告的题目不同（seed/level 不一致），只能粗略比较；建议用 --seed ${baseline.seed} --level ${baseline.level} 重测 / the baseline used other tasks (seed/level differ), so the comparison is rough; re-run with --seed ${baseline.seed} --level ${baseline.level}`);
+    if (differentGenerator(baseline, report)) flag('baseline-generator', false, `基准报告由另一版出题器生成（${baseline.generator} / 本次 ${report.generator}），题目不同，只能粗略比较 / the baseline was produced by another task generator (${baseline.generator}, this run ${report.generator}): other tasks, so the comparison is rough`);
     if (score != null && b.score != null) {
       const drop = b.score - score;
       if (drop >= 20) flag('baseline-score', true, `得分 ${score}，比官方基准 ${b.score} 低 ${drop} 分 / score ${score} is ${drop} points below the official baseline ${b.score}`);
@@ -826,7 +928,7 @@ export function scoreIq(report, { baseline } = {}) {
   }
 
   const strong = flags.filter((f) => f.strong && f.kind !== 'errors');
-  const soft = flags.filter((f) => !f.strong && !f.note && !['baseline-seed', 'errors'].includes(f.kind));
+  const soft = flags.filter((f) => !f.strong && !f.note && !['baseline-seed', 'baseline-generator', 'errors'].includes(f.kind));
   let level;
   if (inconclusive) level = 'questionable';
   else if (strong.length) level = 'untrustworthy';
@@ -842,6 +944,7 @@ export function scoreIq(report, { baseline } = {}) {
     endpoint: report.api?.endpoint || null,
     seed: report.seed,
     level_set: report.level,
+    generator: report.generator || null,
     score,
     l1,
     l2,
@@ -856,6 +959,7 @@ export function scoreIq(report, { baseline } = {}) {
     context: ctx ? { tokens: ctx.approx_tokens, found: ctx.found, prompt_tokens: ctx.meta?.prompt_tokens ?? null, error: ctx.meta?.error || null } : null,
     longOutput: lo ? { n: lo.n, reached: lo.reached, complete: lo.complete, finish_reason: lo.meta?.finish_reason ?? null, error: lo.meta?.error || null } : null,
     baseline: base,
+    effort,
     flags,
     level,
     label: LABEL[level],
@@ -869,7 +973,7 @@ export function renderIq(v, report) {
   const L = [];
   L.push('# 降智检测 / Downgrade check');
   L.push('');
-  L.push(`> ${v.model || '-'} · ${v.endpoint || '-'} · seed ${v.seed} · ${v.level_set}${report.api?.reasoning_effort ? ` · reasoning_effort=${report.api.reasoning_effort}` : ''}`);
+  L.push(`> ${v.model || '-'} · ${v.endpoint || '-'} · seed ${v.seed} · ${v.level_set}${report.api?.reasoning_effort ? ` · reasoning_effort=${report.api.reasoning_effort}` : ''}${v.generator ? ` · gen ${v.generator}` : ''}`);
   L.push('');
   L.push(`**结论 / Verdict: ${v.label}** · 得分 / score **${v.score ?? '-'}**/100`);
   L.push('');
@@ -900,6 +1004,7 @@ export function renderIq(v, report) {
   L.push('|---|---|');
   L.push(`| 推理 token（难题中位数）/ reasoning tokens (median, hard) | ${v.reasoning.reported ? v.reasoning.median : v.reasoning.reasoningTextSeen ? '未计数，但有推理文本 / not counted, reasoning text present' : '未返回 / not reported'} |`);
   L.push(`| 输出 token（难题中位数）/ completion tokens (median, hard) | ${v.reasoning.medianCompletion ?? '-'} |`);
+  if (v.effort) L.push(`| 推理强度对比 / effort check (${v.effort.effort} vs low) | ${v.effort.pairs ? `${v.effort.high} / ${v.effort.low}（${Number.isFinite(v.effort.ratio) ? v.effort.ratio.toFixed(1) : '∞'}×，${v.effort.pairs} 题 / tasks）` : '无 reasoning_tokens / not reported'} |`);
   L.push(`| 输出速度 / output speed | ${v.speed.tokensPerSecond ? `${Math.round(v.speed.tokensPerSecond)} token/s` : '-'} |`);
   if (v.context) {
     const f = v.context.found;
@@ -935,6 +1040,7 @@ export function iqJson(v) {
     endpoint: v.endpoint,
     seed: v.seed,
     level: v.level_set,
+    generator: v.generator,
     verdict: v.level,
     label: v.label,
     score: v.score,
@@ -960,6 +1066,7 @@ export function iqHistoryRecord(report, v, { name, reportPath } = {}) {
     model: report.api?.model || null,
     protocol: report.api?.protocol || null,
     level: report.level,
+    generator: report.generator || null,
     verdict: v.level,
     score: v.score,
     hard: v.l3 == null ? null : Number(v.l3.toFixed(3)),
@@ -978,7 +1085,7 @@ export function detectIqDrift(prev, cur) {
   if (!prev || !cur) return [];
   const out = [];
   const add = (kind, strong, message) => out.push({ kind, strong, message });
-  if (prev.level === cur.level && prev.score != null && cur.score != null && prev.score - cur.score >= 15) {
+  if (prev.level === cur.level && !differentGenerator(prev, cur) && prev.score != null && cur.score != null && prev.score - cur.score >= 15) {
     add('iq-score', prev.score - cur.score >= 25, `降智检测得分 ${prev.score} → ${cur.score} / downgrade-check score ${prev.score} → ${cur.score}`);
   }
   if (prev.reasoning_median >= 200 && cur.reasoning_median != null && cur.reasoning_median / prev.reasoning_median < 0.4) {
@@ -1032,6 +1139,7 @@ export function gradeSheet(text, seed, level = 'quick', model = null) {
     kind: 'iq',
     source: 'sheet',
     iq_version: IQ_VERSION,
+    generator: generatorId(level),
     generated_at: new Date().toISOString(),
     seed,
     level,
@@ -1078,6 +1186,9 @@ export function iqParams(options, env = process.env) {
   } catch (e) {
     return { error: `${en ? 'Error' : '错误'}: ${e.message}` };
   }
+  if (options.effortCheck && !EFFORT_CHECK_LEVELS.includes(options.reasoningEffort)) {
+    return { error: en ? `Error: --effort-check needs --reasoning-effort ${EFFORT_CHECK_LEVELS.join(', ')}` : `错误: --effort-check 需要 --reasoning-effort 为 ${EFFORT_CHECK_LEVELS.join('、')}` };
+  }
   const seed = options.seed != null ? parseInt(options.seed, 10) : undefined;
   return {
     params: {
@@ -1088,7 +1199,8 @@ export function iqParams(options, env = process.env) {
       context: options.context != null ? parseTokens(options.context) ?? 0 : undefined,
       longOutput: !!options.longOutput,
       reasoningEffort: options.reasoningEffort || undefined,
-      thinkingBudget
+      thinkingBudget,
+      effortCheck: !!options.effortCheck
     }
   };
 }
@@ -1148,6 +1260,8 @@ export async function iq(options) {
       console.error(error);
       process.exit(1);
     }
+    const warn = effortWarning(params.model, params.reasoningEffort);
+    if (warn) console.error(`⚠ ${warn}`);
     console.error(en ? `seed ${params.seed} · ${params.level}` : `seed ${params.seed} · ${params.level}（用同一个 --seed 在官方接口上跑可得到可比基准）`);
     report = await runIq({ ...params, onProgress: (d, t) => process.stderr.write(`\r${en ? 'testing' : '检测中'} ${d}/${t}`) });
     process.stderr.write('\n');

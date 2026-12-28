@@ -1,29 +1,23 @@
 English | [简体中文](./README.zh-CN.md)
 
-# Veridict · Cross-checked verification for AI API relays
+# Veridict · Two-way verification for AI API relays
 
-> Fingerprints, capability, protocol, billing — four independent evidence streams answering one auditable question: **is this relay really serving the model it claims?**
-
-One command. The report gives you the verdict, the confidence interval, and the raw evidence side by side.
-
-Any single method misleads: fingerprint-based tools only say "looks like", protocol-level tools cannot tell model tiers apart, capability tests miss silent downgrades. Veridict runs four complementary signals and cross-checks them against each other.
+> Distribution fingerprints + capability / knowledge / reasoning effort, answering one auditable question: **is this relay really serving the model it claims, and has it weakened the reasoning effort?**
 
 ```bash
-./veridict --base-url https://your-relay.example.com --model claude-opus-5-5 --key sk-xxx
+./veridict --base-url https://your-relay.example.com --model gpt-6.3-astra --key sk-xxx
 ```
 
 ---
 
-## Four engines, four different questions
+## Two evidence streams
 
-| Engine | Answers | Method | Form |
-|---|---|---|---|
-| **Dubias** (lm-detector) | **Which model is it, really** | Asks for ~300 integers in 1–355, ranks the response distribution against 83 reference identities, returns a calibrated probability | npm CLI / Python SDK |
-| **hlwy-ai-checker** | Does it look like the tier I paid for | Samples one integer per request and compares the distribution with official baselines (cosine × exp(−JSD)) | Local (ported to a CLI here) |
-| **ccfingerprint** | Has it been downgraded | Graded capability probes + knowledge cutoff + response metadata, scored offline | Node CLI |
-| **veridrop** | Were fields, protocol or billing tampered with | 11 protocol-level detectors: signatures, token billing, long context, structured output | Python CLI |
+| Engine | Answers | Method |
+|---|---|---|
+| **Dubias** (lm-detector) | **Which model is it, really** (Astra / Sol / Luna…) | Asks for ~300 integers in 1–355 and ranks their distribution against 83 reference identities |
+| **ccfingerprint** | Has it been downgraded, has reasoning effort been weakened | Graded reasoning tasks + knowledge/identity probes + reasoning_tokens + reasoning-effort comparison, scored offline |
 
-All four run locally. Your API key is only ever sent to the endpoint you specify.
+Both run locally. Your API key is only ever sent to the endpoint you specify.
 
 ---
 
@@ -31,17 +25,25 @@ All four run locally. Your API key is only ever sent to the endpoint you specify
 
 ```bash
 git clone https://github.com/AleHeinesen/veridict && cd veridict
-./setup.sh            # venv, veridrop, lmfpd, node deps — once
+./setup.sh            # venv, httpx/lmfpd, Node deps — once
 
 # 1) confirm the model id this relay actually exposes (it usually has a custom suffix)
 ./veridict --list-models --base-url https://your-relay.example.com --key sk-xxx
 
-# 2) run the full check
+# 2) run the full check (default: Dubias + ccfingerprint probe + ccfingerprint iq)
 ./veridict --base-url https://your-relay.example.com \
-           --model claude-opus-5-5 --key sk-xxx
+           --model gpt-6.3-astra --key sk-xxx
 ```
 
-Defaults: `--rounds 300 --runs 3`, all four engines. About 4–5 minutes and ¥2–4 (≈ USD 0.3–0.6).
+For GPT-6.3 Astra, use the Responses API and check reasoning effort:
+
+```bash
+./veridict --base-url https://your-relay.example.com/v1 \
+           --model gpt-6.3-astra --key sk-xxx \
+           --api responses --reasoning-effort high --effort-check --audio
+```
+
+`--audio` is ccfingerprint's experimental audio probe and only works with `--api responses` (GPT-6.3's audio input is one way to tell it apart from GPT-6.2).
 
 ---
 
@@ -49,63 +51,18 @@ Defaults: `--rounds 300 --runs 3`, all four engines. About 4–5 minutes and ¥2
 
 `reports/<timestamp>-<host>/report.md` has four parts:
 
-**0 · Model support preflight** — does each engine recognise the model id you gave it. Anything it cannot handle is labelled with what will be skipped, so "not measured" never reads as "passed".
+**0 · Model support preflight** — does ccfingerprint recognise your model id; Dubias loads its reference library at run time.
 
-**1 · Four results** — one row per engine.
+**1 · Results** — one row each for Dubias, ccfingerprint probe, ccfingerprint iq.
 
-**2 · Verdict** — the cross-checked conclusion:
+**2 · Verdict** — the cross-checked reading. Look at:
 
-| Identity (Dubias) | Behaviour (hlwy) | Conclusion |
-|---|---|---|
-| Rank 1, probability ≥90% | ≥96%, interval above threshold | Identity and behaviour both normal |
-| Rank 1, probability ≥90% | 92–96%, interval straddles threshold | Genuine weights, mild downgrade / prompt injection |
-| Rank 1, probability ≥90% | <92% | Possible partial dilution |
-| Not rank 1 | any | Possible model swap |
+- whether Dubias ranks the claimed model 1st and how high its confidence is;
+- the ccfingerprint iq `verdict` (trustworthy / questionable / untrustworthy) and its strong flags;
+- whether there is an `effort-ignored` flag: reasoning_tokens at the requested effort and at low are about the same.
 
-**3 · Details** — per-engine candidate rankings, confidence intervals, failed checks.
-
-**4 · Raw files** — four JSON reports plus the full log of every step.
-
----
-
-## Design decisions worth knowing
-
-**1. Intervals, not point estimates.**
-hlwy's pass threshold is 96%, but with 100 samples the standard error is about ±1.7pp — a point estimate sitting near the threshold flips between "match" and "mild downgrade" from run to run. So every run bootstraps its samples and reports a 95% interval plus `P(≥96%)`; the verdict follows the interval, not the point. At ≥300 samples the interval is roughly ±0.8pp.
-
-**2. Degenerate baselines are excluded automatically.**
-Fingerprint comparison depends on official baselines. If a baseline degenerated during collection (say 200 samples all returned the same number), it has no resolving power — any relay that likes that number "looks like" it. Baselines are checked for value diversity and single-value share on load; degenerate ones are dropped, flagged ⚠️ in the report, and never used to justify a "replaced" verdict.
-
-**3. skip is not pass.**
-veridrop skips detectors it cannot run for an unknown model (for example the signature check carrying 25% weight). A skip is neither a pass nor a failure: it is listed separately and excluded from the total score.
-
-**4. Keys never reach a log.**
-The key is passed to child processes through the environment, never as a command-line argument. Every log is redacted before it is written: anything matching `sk-...` becomes `sk-abc…xyz`. Reports only ever contain the masked form.
-
-**5. List models before guessing.**
-Relays usually rename models (suffixes, group names). A wrong id typically yields `503 model_not_found`, which makes all four engines fail at once and look like "everything failed". Hence `--list-models`, plus an explicit hint when that error is detected.
-
-**6. Protocol auto-detection.**
-Anthropic Messages first, OpenAI Chat Completions second; only if both fail does it fall back to guessing from the model name, and the report states why.
-
-**7. Offline recomputation.**
-`./veridict --reparse reports/<dir>` rebuilds the report from the saved JSON — no API calls, no cost. Improved parsing can be applied to older runs.
-
----
-
-## Model support matrix
-
-The four engines track new models at different speeds; the preflight step makes this explicit:
-
-| Model | hlwy | Dubias | ccfingerprint | veridrop |
-|---|---|---|---|---|
-| `claude-opus-5-5` | ✅ bundled baseline | ✅ | ✅ | ⚠️ not listed |
-| `claude-opus-5` | ✅ | ✅ | ✅ | ✅ |
-| `claude-opus-4-8` | ⚠️ no baseline | ✅ | ✅ | ✅ |
-| `claude-opus-4-7` | ⚠️ no baseline | ✅ | ✅ | ✅ |
-| `claude-sonnet-5-5` | ✅ | ✅ | ✅ | ⚠️ not listed |
-
-⚠️ does not mean unusable — that dimension is simply weaker, and the report says so.
+**3 · Details** — Dubias candidate ranking; ccfingerprint capability ratio / knowledge cutoff / flags; ccfingerprint iq pass rates, reasoning_tokens, `effort_check` comparison.
+**4 · Raw files** — JSON, Markdown and the complete log of every step.
 
 ---
 
@@ -116,15 +73,21 @@ The four engines track new models at different speeds; the preflight step makes 
 | `--base-url` | required | Relay base URL; with or without `/v1` |
 | `--model` | required | The model id as the relay exposes it |
 | `--key` | env `DETECT_KEY` | Use a low-quota test key |
-| `--api` | `auto` | `auto` / `anthropic` / `openai` |
-| `--rounds` | **300** | hlwy sample count; below 150 the verdict is unstable |
-| `--runs` | 3 | ccfingerprint repetitions (catches rotating routing) |
-| `--quick` | off | Fast mode: 120 samples, half the ccfp requests, veridrop `standard` |
-| `--long-context` | off | veridrop long-context probes (expensive) |
-| `--official-key` | — | Official key for ccfingerprint's same-task official-vs-relay comparison |
-| `--veridrop-baseline` | — | Explicit veridrop baseline JSON |
-| `--skip` | — | Any of `hlwy,dubias,ccfp,veridrop` |
-| `--reparse DIR` | — | Rebuild a report offline |
+| `--api` | `auto` | `auto` / `anthropic` / `openai` / `responses`; auto tries Messages, then Chat Completions, then Responses |
+| `--runs` | 3 | ccfingerprint probe repetitions (catches rotating routing) |
+| `--quick` | off | Fast mode: halve the probe set, use iq quick level |
+| `--audio` | off | ccfp probe experimental audio probe (requires `--api responses`) |
+| `--official-key` | — | Official key: runs the official probe baseline and an official iq baseline with the same seed |
+| `--official-base-url` / `--official-api` | same as target | Official endpoint; rarely needed |
+| `--iq` / `--no-iq` | on | Run ccfingerprint iq downgrade / reasoning-effort check |
+| `--iq-level` | standard | iq task set: `quick` (12) / `standard` (23) / `full` (46) |
+| `--iq-rounds` | 1 | Repeat the iq task set to catch intermittent downgrades |
+| `--iq-seed` | random | iq seed; the same seed is used for official baselines |
+| `--iq-baseline REPORT` | — | An existing ccfp iq official report (same seed) |
+| `--reasoning-effort LEVEL` | endpoint default | Reasoning effort sent to ccfp iq, e.g. low / medium / high / xhigh / max |
+| `--effort-check` | off | Re-run hard tasks at low to catch an endpoint that ignores reasoning effort (needs high/xhigh/max) |
+| `--skip` | — | Comma separated: any of `dubias,ccfp,iq` |
+| `--reparse DIR` | — | Rebuild the report offline from saved JSON |
 | `--list-models` | — | List the models this key can see |
 | `--out DIR` | `reports/` | Report directory (or `RELAY_REPORTS_DIR`) |
 
@@ -140,27 +103,25 @@ They can also live in a `.env` file at the repository root (gitignored); it is l
 
 ---
 
-## Cost
+## How reasoning effort is checked
 
-| Step | Requests | Rough cost |
-|---|---|---|
-| hlwy | 300 short requests | ¥1–2 |
-| Dubias | 3 × ~300 integers | ¥0.3–1 |
-| ccfingerprint | 20–40 | ¥0.3–0.8 |
-| veridrop full | ~13 | ¥0.1 |
-| veridrop long context (optional) | 3 very long | ¥3–50 |
+`ccfp iq` reads `usage.completion_tokens_details.reasoning_tokens` (the corresponding reasoning-token field for the Responses API) and compares the amount of reasoning at different reasoning-effort settings.
 
-Default total: **¥2–4** (≈ USD 0.3–0.6), excluding long context. `--quick` roughly halves it.
+- First add `--reasoning-effort high` (or xhigh / max) and see whether reasoning_tokens look normal;
+- Then add `--effort-check`: the same hard tasks are run again at `low`. If the median reasoning_tokens is almost the same at both levels (ratio < 1.2, at least 4 tasks), ccfingerprint flags **effort-ignored** (the endpoint may ignore reasoning effort);
+- The strongest check is `--official-key` or `--iq-baseline`: compare against an official endpoint with the same seed. If the official endpoint differs by ≥2× between the two levels, the flag counts as a strong signal.
+
+Without `--reasoning-effort`, iq only compares against absolute expectations using the endpoint default (frontier models only; mini/nano/flash-class names are just recorded).
 
 ---
 
 ## Known limits
 
-- **All four are black-box statistical inference, not cryptographic proof.** Every tool reports evidence strength, not a verdict of guilt.
-- **Dilution is often gradual** (a fraction of requests routed elsewhere); a single run says little about long-term quality. Re-testing the same relay days apart is more informative.
-- **hlwy's replacement verdict depends on its bundled baselines.** Degenerate or stale baselines invalidate it (degenerate ones are dropped automatically, but the rest are not guaranteed fresh).
-- **veridrop's signature check only proves the request reached Anthropic**, not which tier answered; and by default it only validates signature presence and format — end-to-end verification needs an extra flag.
-- **Knowledge-cutoff probes are noisy.** A single reading is not enough to declare a downgrade.
+- **All of it is black-box statistical inference, not cryptographic proof.**
+- **Dubias is a closed-set ranker.** It only ranks the 83 reference identities. If the real model is missing from the library, some other top candidate can still rank first — do not convict from one run; repeat and check at different times.
+- **ccfingerprint iq has sampling noise.** More tasks means a steadier read; use `--iq-rounds` or re-run on another day for intermittent downgrades.
+- **You need an official baseline.** Without it, `effort-ignored` is only a soft suspicion; a relay stripping the reasoning_tokens field also makes effort unverifiable.
+- **If ccfingerprint does not recognise the model id**, the preflight marks ⚠️ and that dimension is weaker.
 
 ---
 
@@ -172,35 +133,12 @@ veridict/
 ├── setup.sh                   # dependency bootstrap
 ├── run_detect.py              # orchestrator
 ├── adapters/
-│   ├── hlwy_fingerprint.py    # CLI port of the hlwy method (reads its baselines)
 │   └── dubias_probe.py        # Dubias / lmfpd adapter
-├── tests/
-│   ├── mock_relay.py          # fake relay for zero-cost rehearsals
-│   ├── test_parity.py         # port vs upstream JS, numerically
-│   ├── test_baselines.py      # degenerate-baseline and CI regressions
-│   └── parity_math.js / parity_js.json
-├── tools/                     # three upstream projects, under their own licences (see NOTICE)
-│   ├── hlwy-ai-checker/
-│   ├── ccfingerprint/
-│   └── veridrop/
+├── tools/
+│   └── ccfingerprint/         # upstream project, MIT, see NOTICE
 └── reports/                   # output (gitignored)
 ```
 
-### Zero-cost rehearsal
-
-```bash
-# terminal A: replay an official baseline's numbers, pretending to be a relay
-.venv/bin/python tests/mock_relay.py --baseline claude-opus-5-5 --port 8931
-
-# terminal B: should report a match
-./veridict --base-url http://127.0.0.1:8931 --model claude-opus-5-5 \
-           --key sk-test --rounds 200 --skip dubias,ccfp,veridrop
-```
-
-Switch `--baseline` to `claude-sonnet-5-5` and it should report a mismatch.
-
----
-
 ## Licence and upstream
 
-This repository is MIT licensed. The three projects under `tools/` are distributed under their own licences (LGPL-2.1 / MIT / AGPL-3.0); see [NOTICE](./NOTICE). Dubias is used through the `lmfpd` package (MIT).
+This repository is MIT licensed. `tools/ccfingerprint` is distributed under MIT; Dubias is used through the `lmfpd` package (MIT). See [NOTICE](./NOTICE).

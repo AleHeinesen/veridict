@@ -1,17 +1,18 @@
 #!/usr/bin/env python3
-"""run_detect.py —— 中转站「是不是真·宣称模型」组合检测。
+"""run_detect.py —— 中转站「是不是真·宣称模型」两路组合检测。
 
-一次输入 base_url + key + model，顺序跑三套互补的检测：
+一次输入 base_url + key + model，跑两套互补的检测：
 
-  1. hlwy-ai-checker  → 随机数分布指纹（是不是同一个模型权重）
-  2. ccfingerprint    → 能力/知识截止/接口元数据（有没有降智）
-  3. veridrop         → 协议字段/签名/计费/长上下文（字段级真伪证据）
+  1. Dubias / lm-detector → 数字分布指纹，83 个参考身份的闭集排序（到底是哪个模型）
+  2. ccfingerprint        → 能力 / 知识 / 身份 + iq 降智检测和 reasoning effort
+                              （有没有被降智 / 思考强度是不是被削）
 
 每家结果单独落盘，最后合成一份 report.md + summary.json。
 
 用法：
-  ./run_detect.py --base-url https://api.example.com --model claude-opus-4-7 --key sk-xxx
-  ./run_detect.py ... --official-key sk-ant-xxx     # 额外拿官方端点做基线对比
+  ./run_detect.py --base-url https://api.example.com --model gpt-6.3-astra --key sk-xxx
+  ./run_detect.py ... --api responses --reasoning-effort max --effort-check
+  ./run_detect.py ... --official-key sk-xxx     # 额外拿官方端点做同题基线对比
 """
 
 from __future__ import annotations
@@ -19,6 +20,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import random
 import re
 import shutil
 import subprocess
@@ -47,15 +49,14 @@ _load_dotenv(ROOT / ".env")
 # 报告目录：默认仓库内 reports/，可用 --out 或 RELAY_REPORTS_DIR 覆盖
 REPORTS_HOME = Path(os.environ.get("RELAY_REPORTS_DIR") or (ROOT / "reports"))
 VENV_PY = ROOT / ".venv" / "bin" / "python"
-RELAY_DETECTOR = ROOT / ".venv" / "bin" / "relay-detector"
-HLWY = ROOT / "adapters" / "hlwy_fingerprint.py"
 DUBIAS = ROOT / "adapters" / "dubias_probe.py"
 CCFP = ROOT / "tools" / "ccfingerprint" / "bin" / "ccfp.js"
-VERIDROP_DIR = ROOT / "tools" / "veridrop"
-VERIDROP_BASELINES = VERIDROP_DIR / "data" / "baselines"
-VERIDROP_SRC = VERIDROP_DIR / "src"
-# ediable 安装的 .pth 在这台机器上时灵时不灵，显式给 PYTHONPATH 更可靠
-VERIDROP_ENV = {"PYTHONPATH": str(VERIDROP_SRC)}
+
+OFFICIAL_BASE_URLS = {
+    "anthropic": "https://api.anthropic.com",
+    "openai": "https://api.openai.com/v1",
+    "responses": "https://api.openai.com/v1",
+}
 
 # 无论用哪个 python 启动，都自动切到本目录的 venv（依赖都在里面）
 if VENV_PY.exists() and Path(sys.executable).resolve() != VENV_PY.resolve():
@@ -99,6 +100,22 @@ def load_json(path: Path) -> dict | None:
         return None
 
 
+def _stdout_json(text: str) -> dict | None:
+    """ccfp --json prints one JSON object; tolerate a banner before it."""
+    text = text or ""
+    i = text.find("{")
+    dec = json.JSONDecoder()
+    while i >= 0:
+        try:
+            obj, _ = dec.raw_decode(text[i:])
+            if isinstance(obj, dict):
+                return obj
+        except Exception:                                          # noqa: BLE001
+            pass
+        i = text.find("{", i + 1)
+    return None
+
+
 def step(name: str, cmd: list[str], *, cwd: Path | None = None,
          env_extra: dict | None = None, timeout: int = 900,
          out_dir: Path, quiet: bool = True) -> dict:
@@ -138,8 +155,14 @@ def probe_protocol(base_url: str, key: str, model: str, timeout: float = 30) -> 
                               "messages": [{"role": "user", "content": "hi"}]})
             if r2.status_code == 200 and "choices" in r2.text:
                 return "openai", "探测 /v1/chat/completions 成功"
+            r3 = c.post(base + "/v1/responses",
+                        headers={"Authorization": f"Bearer {key}"},
+                        json={"model": model, "input": "hi",
+                              "max_output_tokens": 16})
+            if r3.status_code == 200 and ("output" in r3.text or "response" in r3.text):
+                return "responses", "探测 /v1/responses 成功"
             return ("anthropic" if "claude" in model.lower() else "openai",
-                    f"两种协议都未探通（{r.status_code}/{r2.status_code}），按模型名推断")
+                    f"三种协议都未探通（{r.status_code}/{r2.status_code}/{r3.status_code}），按模型名推断")
     except Exception as e:                                        # noqa: BLE001
         return ("anthropic" if "claude" in model.lower() else "openai",
                 f"探测异常（{type(e).__name__}），按模型名推断")
@@ -147,56 +170,21 @@ def probe_protocol(base_url: str, key: str, model: str, timeout: float = 30) -> 
 
 # ------------------------------------------------------------------ 模型认知预检
 def preflight(a, api: str) -> dict:
-    """开跑前先确认：这三家到底认不认识你要测的模型。
-
-    认不认识直接决定结论强度——比如 veridrop 的模型表只到 4-8，
-    遇到 5.5 会静默跳过「思维签名」这一项（占 25% 权重），不提示的话
-    用户会以为那 25 分是"通过了"。
-    """
+    """开跑前先确认 ccfingerprint 认不认识你要测的模型（Dubias 用运行时参考库）。"""
     out: dict = {}
-
-    # hlwy：有没有同名官方基线
-    try:
-        sys.path.insert(0, str(ROOT / "adapters"))
-        import hlwy_fingerprint as H
-        b = H.pick_baseline(H.load_baselines(), a.model)
-        out["hlwy"] = {
-            "known": bool(b),
-            "detail": (f"官方基线 {b['name']}（{b.get('iterations')} 样本，"
-                       f"{str(b.get('timestamp'))[:10]}）" if b else "无同名基线，只能和别的模型比"),
-        }
-    except Exception as e:                                          # noqa: BLE001
-        out["hlwy"] = {"known": False, "detail": f"预检失败：{e}"}
 
     # ccfingerprint：身份表里有没有
     try:
         p1 = subprocess.run([node_bin(), str(CCFP), "models", a.model],
                             capture_output=True, text=True, timeout=60)
-        first = (p1.stdout or "").strip().splitlines()[0][:60] if p1.stdout.strip() else ""
-        out["ccfp"] = {"known": "身份表里没有" not in p1.stdout, "detail": first}
+        stdout = p1.stdout or ""
+        first = stdout.strip().splitlines()[0][:80] if stdout.strip() else ""
+        known = p1.returncode == 0 and "身份表里没有" not in stdout
+        if not stdout.strip():
+            first = f"预检命令失败（exit={p1.returncode}）{(p1.stderr or '').strip()[:100]}"
+        out["ccfp"] = {"known": known, "detail": first}
     except Exception as e:                                          # noqa: BLE001
         out["ccfp"] = {"known": False, "detail": f"预检失败：{e}"}
-
-    # veridrop：Anthropic 模型表
-    if api == "anthropic":
-        try:
-            code = ("import json,sys;"
-                    "from relay_detector.protocols.anthropic.config import lookup_model;"
-                    "print(json.dumps({'known': bool(lookup_model(sys.argv[1]))}))")
-            p2 = subprocess.run([str(VENV_PY), "-c", code, a.model],
-                                capture_output=True, text=True, timeout=60,
-                                env={**os.environ, **VERIDROP_ENV})
-            known = json.loads(p2.stdout.strip().splitlines()[-1])["known"]
-            out["veridrop"] = {
-                "known": known,
-                "detail": ("已收录" if known else
-                           "模型表未收录 → 「思维签名」等按模型派发参数的项目会跳过，"
-                           "且没有同名基线可比"),
-            }
-        except Exception as e:                                      # noqa: BLE001
-            out["veridrop"] = {"known": False, "detail": f"预检失败：{e}"}
-    else:
-        out["veridrop"] = {"known": True, "detail": "非 Anthropic 协议，按用户提供模型名直接跑"}
     return out
 
 
@@ -216,18 +204,7 @@ def list_models(base_url: str, key: str, timeout: float = 25) -> list[str]:
     return []
 
 
-# ------------------------------------------------------------------ 三个步骤
-def run_hlwy(a, api, out_dir) -> dict:
-    out = out_dir / "hlwy.json"
-    cmd = [str(VENV_PY), str(HLWY),
-           "--base-url", a.base_url, "--model", a.model, "--api", api,
-           "--rounds", str(a.rounds), "--anti-target",
-           "--out", str(out)]
-    r = step("hlwy", cmd, env_extra={"HLWY_KEY": a.key}, out_dir=out_dir)
-    data = load_json(out) or {}
-    return {"step": r, "data": data}
-
-
+# ------------------------------------------------------------------ 运行步骤
 def run_dubias(a, api, out_dir) -> dict:
     out = out_dir / "dubias.json"
     cmd = [str(VENV_PY), str(DUBIAS),
@@ -237,23 +214,36 @@ def run_dubias(a, api, out_dir) -> dict:
     return {"step": r, "data": load_json(out) or {}}
 
 
+def official_target(a, api: str) -> tuple[str, str]:
+    """官方端点的协议与地址；默认跟被检端点同协议。"""
+    off_api = a.official_api or api
+    if off_api not in OFFICIAL_BASE_URLS:
+        off_api = "anthropic" if api == "anthropic" else "openai"
+    off_base = a.official_base_url or OFFICIAL_BASE_URLS[off_api]
+    return off_api, off_base
+
+
 def run_ccfp(a, api, out_dir) -> dict:
     node = node_bin()
     env = {"CCFP_API_KEY": a.key}
     baseline = None
 
     if a.official_key:
-        off_api = a.official_api or ("anthropic" if api == "anthropic" else "openai")
-        off_base = a.official_base_url or (
-            "https://api.anthropic.com" if off_api == "anthropic" else "https://api.openai.com/v1")
+        off_api, off_base = official_target(a, api)
         base_rep = out_dir / "ccfp-official-baseline.json"
-        r0 = step("ccfp-official", [
+        cmd0 = [
             node, str(CCFP), "probe",
             "--api", off_api, "--base-url", off_base, "--model", a.model,
             "--api-key-env", "CCFP_OFFICIAL_KEY",
             "--report", str(base_rep),
             "--output", str(out_dir / "ccfp-official-verdict.md"),
-        ], env_extra={"CCFP_OFFICIAL_KEY": a.official_key}, out_dir=out_dir)
+        ]
+        if a.quick:
+            cmd0.append("--quick")
+        if a.audio:
+            cmd0.append("--audio")
+        r0 = step("ccfp-official", cmd0,
+                  env_extra={"CCFP_OFFICIAL_KEY": a.official_key}, out_dir=out_dir)
         if r0["rc"] == 0 and base_rep.exists():
             baseline = base_rep
 
@@ -269,112 +259,61 @@ def run_ccfp(a, api, out_dir) -> dict:
         cmd.append("--quick")
     if baseline:
         cmd += ["--baseline", str(baseline)]
+    if a.audio:
+        cmd.append("--audio")
     r = step("ccfp", cmd, env_extra=env, out_dir=out_dir)
 
-    verdict = None
-    for line in (r["stdout"] or "").splitlines():
-        line = line.strip()
-        if line.startswith("{"):
-            try:
-                verdict = json.loads(r["stdout"][r["stdout"].index(line):])
-                break
-            except Exception:                                      # noqa: BLE001
-                continue
+    verdict = _stdout_json(r["stdout"])
     if verdict:
         (out_dir / "ccfp-verdict.json").write_text(
             json.dumps(verdict, ensure_ascii=False, indent=2), encoding="utf-8")
     return {"step": r, "verdict": verdict, "report_file": report}
 
 
-def run_veridrop(a, api, out_dir) -> dict:
-    rep = out_dir / "veridrop.json"
-    key_env = "ANTHROPIC_API_KEY" if api == "anthropic" else "OPENAI_API_KEY"
-    cmd = [str(RELAY_DETECTOR), "detect",
-           "--base-url", a.base_url, "--model", a.model,
-           "--protocol", api, "--mode", "full" if not a.quick else "standard",
-           "--output", str(rep)]
-    if a.long_context:
-        cmd.append("--long-context")
-    r = step("veridrop", cmd, cwd=VERIDROP_DIR,
-             env_extra={**VERIDROP_ENV, key_env: a.key}, out_dir=out_dir)
-    data = load_json(rep) or {}
+def run_ccfp_iq(a, api, out_dir, *, baseline: Path | None = None,
+                official: bool = False) -> dict:
+    """跑 ccfp iq：降智检测 / reasoning tokens / --effort-check。"""
+    node = node_bin()
+    name = "ccfp-iq-official" if official else "ccfp-iq"
+    report = out_dir / ("ccfp-iq-official.json" if official else "ccfp-iq-report.json")
+    md = out_dir / f"{name}.md"
+    verdict_file = out_dir / f"{name}-verdict.json"
 
-    cmp_data = None
-    cmp_note = None
-    if data:
-        cmp_out = out_dir / "veridrop-compare.json"
-        cmd2 = [str(RELAY_DETECTOR), "compare", str(rep)]
-        if a.veridrop_baseline:
-            cmd2 += ["--baseline", str(Path(a.veridrop_baseline).resolve())]
-        else:
-            cmd2 += ["--baseline-dir", str(VERIDROP_BASELINES)]
-        r2 = step("veridrop-compare", cmd2 + ["-o", str(cmp_out)],
-                  cwd=VERIDROP_DIR, env_extra=VERIDROP_ENV, out_dir=out_dir)
-        cmp_data = load_json(cmp_out)
-        if cmp_data is None:
-            avail = sorted(x.stem.replace("_full", "") for x in VERIDROP_BASELINES.glob("*_full.json"))
-            cmp_note = (f"没有 `{a.model}` 的同名官方基线，字段级对比跳过。"
-                        f"自带基线：{', '.join(avail)}；"
-                        f"自采：tools/veridrop/bench.sh，或用 --veridrop-baseline 指定")
-    return {"step": r, "data": data, "compare": cmp_data, "cmp_note": cmp_note}
+    if official:
+        api2, base_url = official_target(a, api)
+        key_env = "CCFP_OFFICIAL_KEY"
+        env_extra = {"CCFP_OFFICIAL_KEY": a.official_key}
+    else:
+        api2, base_url = api, a.base_url
+        key_env = "CCFP_API_KEY"
+        env_extra = {"CCFP_API_KEY": a.key}
+
+    cmd = [node, str(CCFP), "iq",
+           "--api", api2, "--base-url", base_url, "--model", a.model,
+           "--api-key-env", key_env,
+           "--level", a.iq_level,
+           "--report", str(report),
+           "--output", str(md),
+           "--json", "--lang", "zh",
+           "--rounds", str(a.iq_rounds)]
+    if a.iq_seed is not None:
+        cmd += ["--seed", str(a.iq_seed)]
+    if a.reasoning_effort:
+        cmd += ["--reasoning-effort", a.reasoning_effort]
+    if a.effort_check:
+        cmd.append("--effort-check")
+    if baseline:
+        cmd += ["--baseline", str(baseline)]
+
+    r = step(name, cmd, env_extra=env_extra, out_dir=out_dir)
+    verdict = _stdout_json(r["stdout"])
+    if verdict:
+        verdict_file.write_text(json.dumps(verdict, ensure_ascii=False, indent=2),
+                                encoding="utf-8")
+    return {"step": r, "verdict": verdict, "report": load_json(report) or {}}
 
 
 # ------------------------------------------------------------------ 汇总
-def _degenerate_map() -> dict:
-    try:
-        sys.path.insert(0, str(ROOT / "adapters"))
-        import hlwy_fingerprint as H
-        return {b.get("name"): bool(b.get("_degenerate")) for b in H.load_baselines()}
-    except Exception:                                              # noqa: BLE001
-        return {}
-
-
-def summarize_hlwy(d: dict | None, skipped: bool = False) -> dict:
-    if skipped:
-        return {"ok": False, "skipped": True, "line": "已跳过"}
-    if not d or not d.get("ok"):
-        return {"ok": False, "line": (d or {}).get("error") or "无结果"}
-
-    deg = _degenerate_map()
-    bad = [m["baseline"] for m in (d.get("matches") or []) if deg.get(m["baseline"])]
-    replaced = d.get("replaced_by")
-    verdict = (d.get("verdict") or {}).get("text")
-    pct = d.get("verdict_pct")
-
-    # 防御：任何来源的数据若把退化基线当作替换判据，这里统一纠正
-    if replaced and deg.get(replaced):
-        replaced = None
-        verdict = ("模型一致" if (pct or 0) >= 96
-                   else "模型有少许降智" if (pct or 0) >= 92
-                   else "模型严重降智或者被偷换为其他模型")
-
-    ci = d.get("ci")
-    if not ci and (d.get("samples") and len(d["samples"]) >= 30 and d.get("claimed_baseline")):
-        try:
-            sys.path.insert(0, str(ROOT / "adapters"))
-            import hlwy_fingerprint as H
-            base = next((b for b in H.load_baselines()
-                         if b.get("name") == d["claimed_baseline"]), None)
-            if base:
-                ci = H.bootstrap_ci(d["samples"], base)
-        except Exception:                                          # noqa: BLE001
-            ci = None
-
-    return {
-        "ok": True,
-        "score": pct,
-        "verdict": verdict,
-        "level": (d.get("verdict") or {}).get("level"),
-        "claimed_baseline": d.get("claimed_baseline"),
-        "top": (d.get("matches") or [{}])[0].get("baseline"),
-        "samples": d.get("samples_valid"),
-        "replaced_by": replaced,
-        "degenerate": bad,
-        "ci": ci,
-        "note": d.get("noise_warning"),
-    }
-
-
 def summarize_dubias(d: dict | None, skipped: bool = False) -> dict:
     if skipped:
         return {"ok": False, "skipped": True, "line": "已跳过"}
@@ -420,6 +359,9 @@ def summarize_ccfp(v: dict | None, skipped: bool = False) -> dict:
     cap = v.get("capability") or {}
     know = v.get("knowledge") or {}
     ratio = cap.get("ratio")
+    api = v.get("api") or {}
+    returned = ", ".join(str(m.get("value")) for m in (api.get("returnedModels") or [])
+                         if isinstance(m, dict) and m.get("value"))
     return {
         "ok": True,
         "score": round(float(v.get("confidence") or 0), 1),
@@ -432,101 +374,138 @@ def summarize_ccfp(v: dict | None, skipped: bool = False) -> dict:
         "cutoff": know.get("latest_known"),
         "cutoff_next": know.get("earliest_unknown"),
         "identity_mismatch": v.get("identity_mismatch"),
+        "returned": returned or None,
+        "audio": v.get("audio"),
         "flags": v.get("flags") or [],
     }
 
 
-def summarize_veridrop(d: dict | None, cmp_d: dict | None, skipped: bool = False,
-                       note: str | None = None) -> dict:
+def _median(xs: list[float]) -> float | None:
+    xs = sorted(x for x in xs if isinstance(x, (int, float)))
+    if not xs:
+        return None
+    m = len(xs) // 2
+    return xs[m] if len(xs) % 2 else (xs[m - 1] + xs[m]) / 2
+
+
+def _iq_effort_check(report: dict | None) -> dict | None:
+    """Recompute ccfp iq's effort_check stats from the raw report.
+
+    `ccfp iq --json` 的摘要里没有 effort_check；原始 report 里有。
+    这里按 ccfp 自己的定义算难题在选定 effort 与 low 下的 reasoning_tokens 差。
+    """
+    report = report or {}
+    ec = report.get("effort_check") or {}
+    if not ec:
+        return None
+    rounds = report.get("rounds") or []
+    main = {}
+    if rounds and isinstance(rounds[0], dict):
+        for r in rounds[0].get("results") or []:
+            if not isinstance(r, dict):
+                continue
+            meta = r.get("meta") or {}
+            rt = meta.get("reasoning_tokens")
+            if isinstance(rt, (int, float)) and not isinstance(rt, bool):
+                main[r.get("id")] = rt
+
+    pairs = []
+    for r in ec.get("results") or []:
+        if not isinstance(r, dict):
+            continue
+        meta = r.get("meta") or {}
+        if meta.get("error"):
+            continue
+        low = meta.get("reasoning_tokens")
+        high = main.get(r.get("id"))
+        if isinstance(low, (int, float)) and isinstance(high, (int, float)):
+            pairs.append((high, low))
+    high = _median([p[0] for p in pairs])
+    low = _median([p[1] for p in pairs])
+    ratio = None
+    if high is not None and low is not None:
+        ratio = (round(high / low, 2) if low else (None if high == 0 else float("inf")))
+    return {"effort": ec.get("compared_with"), "pairs": len(pairs),
+            "high": high, "low": low, "ratio": ratio}
+
+
+def summarize_ccfp_iq(v: dict | None, report: dict | None = None,
+                      skipped: bool = False) -> dict:
     if skipped:
         return {"ok": False, "skipped": True, "line": "已跳过"}
-    if not d:
-        return {"ok": False, "line": "未产出报告（见 veridrop.log）", "note": note}
-    total = round(float(d.get("total_score") or 0), 1)
-    verdict = d.get("verdict")
-    bad = [r for r in (d.get("results") or [])
-           if isinstance(r, dict) and r.get("status") in ("fail", "error", "warn")]
+    if not v:
+        return {"ok": False, "line": "未拿到 iq 的 JSON 结论（见 ccfp-iq.log）"}
     out = {
         "ok": True,
-        "note": note,
-        "score": total,
-        "verdict": verdict,
-        "tier": d.get("tier_title") or d.get("tier"),
-        "failed": [{"name": r.get("display_name") or r.get("name"),
-                    "score": r.get("score"), "status": r.get("status")} for r in bad],
-        "skipped_detectors": [r.get("display_name") or r.get("name")
-                    for r in (d.get("results") or [])
-                    if isinstance(r, dict) and r.get("status") == "skip"],
-        "summary": d.get("summary"),
+        "score": v.get("score"),
+        "verdict": v.get("verdict"),
+        "label": v.get("label"),
+        "level": v.get("level"),
+        "seed": v.get("seed"),
+        "pass_rate": v.get("pass_rate") or {},
+        "reasoning": v.get("reasoning") or {},
+        "tokens_per_second": v.get("tokens_per_second"),
+        "flags": v.get("flags") or [],
+        "baseline": v.get("baseline"),
+        "context": v.get("context"),
+        "long_output": v.get("long_output"),
     }
-    if cmp_d:
-        out["baseline_total"] = (cmp_d.get("baseline_meta") or {}).get("total_score")
-        out["relay_total"] = (cmp_d.get("relay_meta") or {}).get("total_score")
-        out["severity"] = cmp_d.get("overall_severity")
-        out["compare_summary"] = cmp_d.get("summary")
-        out["baseline_total"] = round(float(out["baseline_total"]), 1)
-        out["relay_total"] = round(float(out["relay_total"]), 1)
+    ec = _iq_effort_check(report)
+    if ec:
+        out["effort_check"] = ec
     return out
 
 
-def cross_check(h: dict, c: dict, v: dict, du: dict | None = None) -> list[str]:
-    du = du or {}
+def cross_check(du: dict, c: dict, iq: dict) -> list[str]:
     notes: list[str] = []
 
-    for item, label in ((h, "hlwy"), (c, "ccfingerprint"), (v, "veridrop"), (du, "dubias")):
+    for item, label in ((du, "Dubias"), (c, "ccfingerprint"), (iq, "ccfingerprint iq")):
         if item.get("skipped"):
             notes.append(f"{label} 已按参数跳过。")
         elif not item.get("ok") and not item.get("line"):
             notes.append(f"{label} 没跑出结果 —— 这一维缺失。")
 
     # 1) 身份：以 Dubias 的闭集排序为主
-    identity = None
     if du.get("ok"):
-        rank, conf = du.get("claimed_rank"), du.get("score") or 0
+        rank, conf, top = du.get("claimed_rank"), du.get("score") or 0, du.get("top")
         if rank == 1 and conf >= 90:
-            identity = f"权重吻合 `{du.get('top')}`（闭集概率 {conf}%，第 1 名）"
+            notes.append(f"身份：Dubias 闭集排序第 1 名 `{top}`（{conf}%），支持宣称模型。")
         elif rank == 1:
-            identity = f"最像 `{du.get('top')}` 但置信度只有 {conf}%，证据偏弱"
+            notes.append(f"身份：Dubias 最像 `{top}`，但置信度只有 {conf}%，证据偏弱。")
         else:
-            identity = f"排序否认声称模型：最像 `{du.get('top')}`，声称模型排第 {rank}"
+            notes.append(f"⚠️ 【疑似换模型】Dubias 排序否认声称模型：最像 `{top}`，"
+                         f"声称模型排第 {rank}。")
 
-    # 2) 行为：hlwy 的分布匹配度
-    beh = None
-    if h.get("ok"):
-        pct = h.get("score") or 0
-        if pct >= 96:
-            beh = f"分布与官方基线一致（{pct}%）"
-        elif pct >= 92:
-            beh = f"分布轻度偏移（{pct}%，低于 96% 阈值）"
-        else:
-            beh = f"分布明显偏离（{pct}%）"
-
-    # 3) 能力：ccfp
-    cap = None
+    # 2) ccfingerprint 的 probe 与 iq 是同一工具的两种证据，分开读
     if c.get("ok"):
-        cap = f"能力通过率 {c.get('cap')}%，可信度 {c.get('score')}"
+        one = (f"ccfingerprint：可信度 {c.get('score')} → {c.get('verdict')}"
+               f"，能力通过率 {c.get('cap')}%")
+        if c.get("cutoff"):
+            one += f"，推断知识截止 {c.get('cutoff')}"
+        notes.append(one + "。")
+        for f in (c.get("flags") or [])[:3]:
+            if isinstance(f, str):
+                notes.append(f"ccfp flag：{f}")
 
-    if identity and "吻合" in identity and beh and "轻度偏移" in beh:
-        notes.append(f"身份成立而行为偏移：{identity}，{beh} —— 更像【真权重 + 注入/降智】，不是被换成别的模型。")
-    elif identity and "吻合" in identity and beh and "一致" in beh:
-        notes.append(f"身份与行为都正常：{identity}；{beh}。")
-    elif identity and "否认" in identity:
-        notes.append(f"⚠️ 【疑似换模型】{identity}。")
-    elif beh and "明显偏离" in beh and identity and "吻合" in identity:
-        notes.append(f"⚠️ 权重像 {du.get('top')} 但分布明显偏离 —— 可能灰度掺水或注入较重。")
+    if iq.get("ok"):
+        notes.append(f"ccfingerprint iq：{iq.get('label')}（{iq.get('score')}/100，{iq.get('verdict')}）。")
+        for f in iq.get("flags") or []:
+            if isinstance(f, dict) and f.get("strong"):
+                notes.append("⚠️ " + str(f.get("message") or f.get("kind") or ""))
+        ec = iq.get("effort_check") or {}
+        if ec.get("pairs"):
+            ratio = ec.get("ratio")
+            ratio_txt = f"{ratio}×" if isinstance(ratio, (int, float)) else "—"
+            notes.append(f"思考强度对照（{ec.get('effort')} vs low）：难题 reasoning_tokens 中位数 "
+                         f"{ec.get('high')} / {ec.get('low')}（{ratio_txt}，{ec.get('pairs')} 题）。")
+            if ec.get("pairs", 0) >= 4 and isinstance(ratio, (int, float)) and ratio < 1.2:
+                notes.append("⚠️ 两档 reasoning tokens 几乎相同 —— 接口可能忽略 reasoning effort。")
 
-    if cap:
-        notes.append(cap + "。")
-    if v.get("ok") and v.get("failed"):
-        names = "、".join(f"{f['name']}({f.get('score')})" for f in v["failed"][:4])
-        notes.append(f"veridrop 未达标项：{names}。")
-    if v.get("skipped_detectors"):
-        notes.append(f"veridrop 跳过（不计分）：{'、'.join(v['skipped_detectors'])}。")
     return notes
 
 
-def build_report(a, api, api_reason, res, h, c, v, du, pre, out_dir) -> Path:
-    notes = cross_check(h, c, v, du)
+def build_report(a, api, api_reason, c, du, iq, pre, out_dir) -> Path:
+    notes = cross_check(du, c, iq)
     for name, info in (pre or {}).items():
         if not info.get("known"):
             notes.append(f"⚠️ {name} 不认识 `{a.model}`：{info.get('detail')}")
@@ -534,6 +513,18 @@ def build_report(a, api, api_reason, res, h, c, v, du, pre, out_dir) -> Path:
     def cell(x, k, suffix=""):
         val = x.get(k)
         return f"{val}{suffix}" if val not in (None, "") else "—"
+
+    params = [f"runs={a.runs}", f"iq={getattr(a, 'iq_level', '—')}"]
+    if a.quick:
+        params.append("quick")
+    if getattr(a, "reasoning_effort", None):
+        params.append(f"effort={a.reasoning_effort}")
+    if getattr(a, "effort_check", False):
+        params.append("effort-check")
+    if getattr(a, "audio", False):
+        params.append("audio")
+    if a.official_key:
+        params.append("official-baseline")
 
     lines = [
         "# 中转站检测报告",
@@ -543,9 +534,7 @@ def build_report(a, api, api_reason, res, h, c, v, du, pre, out_dir) -> Path:
         f"- 协议：**{api}**（{api_reason}）",
         f"- 时间：{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
         f"- Key：`{getattr(a, 'key_masked', None) or mask(a.key)}`",
-        f"- 参数：rounds={a.rounds} runs={a.runs} "
-        f"{'quick ' if a.quick else ''}{'long-context ' if a.long_context else ''}"
-        f"{'official-baseline ' if a.official_key else ''}",
+        f"- 参数：{' '.join(params)}",
         "",
         "## 〇、模型支持预检",
         "",
@@ -554,113 +543,91 @@ def build_report(a, api, api_reason, res, h, c, v, du, pre, out_dir) -> Path:
     ]
     for name, info in (pre or {}).items():
         lines.append(f"| {name} | {'✅' if info.get('known') else '⚠️ 否'} | {info.get('detail') or ''} |")
-    lines.append("| dubias | ℹ️ | 参考库运行时加载（修订版本见结果行），闭集排序会给出最像的候选 |")
+    lines.append("| dubias | ℹ️ | 参考库运行时加载（版本见结果），闭集排序给出最像的候选 |")
     lines += [
         "",
-        "## 一、四家结果",
+        "## 一、结果",
         "",
         "| 工具 | 关键分数 | 判定 | 覆盖的维度 |",
         "|---|---|---|---|",
-        f"| hlwy 随机数指纹 | {cell(h,'score','%')} | {cell(h,'verdict') if h.get('ok') else (h.get('line') or '—')} | 是否同一模型权重 |",
         f"| Dubias 数字指纹 | {cell(du,'score')} | {cell(du,'verdict') if du.get('ok') else (du.get('line') or '—')} | 闭集排序：到底是哪个模型 |",
-        f"| ccfingerprint | {cell(c,'score')} | {cell(c,'verdict')} | 能力/知识截止/接口元数据 |",
-        f"| veridrop | {cell(v,'score','/100')} | {cell(v,'verdict')} | 协议字段/签名/计费/上下文 |",
+        f"| ccfingerprint | {cell(c,'score')} | {cell(c,'verdict')} | 能力/知识/接口元数据 |",
+        f"| ccfingerprint iq | {cell(iq,'score')} | {cell(iq,'label') if iq.get('ok') else (iq.get('line') or '—')} | 降智 / 思考强度 |",
         "",
         "## 二、判读",
         "",
     ]
-    lines += [f"- {n}" for n in notes] or ["- 三个维度都正常返回，未见明显异常信号。"]
+    lines += [f"- {n}" for n in notes] or ["- 两个维度的核心结果都正常返回，未见明显异常信号。"]
 
-    lines += ["", "## 三、明细", "", "### 1. hlwy 随机数分布指纹", ""]
-    if h.get("ok"):
-        d = res["hlwy"]["data"]
-        lines += [
-            f"- 有效样本：{h['samples']}，比对基线：`{h.get('claimed_baseline')}`",
-            f"- 综合匹配度 **{h['score']}%** → **{h['verdict']}**",
-        ]
-        ci = h.get("ci")
-        if ci:
-            lines.append(f"- 重采样（{ci['iters']} 次）：中位 **{ci['median']}%**，"
-                         f"95% 区间 **[{ci['low']}, {ci['high']}]**；"
-                         f"P(≥96%判一致)={ci['p_ge_96']}%，P(<92%判严重)={ci['p_lt_92']}%")
-            if ci["p_ge_96"] < 70:
-                lines.append("- ⚠️ 结论正好压在 96% 阈值附近，**单次不要下死结论**，看区间和多次中位数")
-        if h.get("note"):
-            lines.append(f"- ⚠️ {h['note']}")
-        lines += ["", "| 基线 | 余弦 | JS散度 | 模式一致 | 综合匹配度 |", "|---|---|---|---|---|"]
-        deg_map = _degenerate_map()
-        for m in (d.get("matches") or [])[:6]:
-            mark = " ⚠️退化" if deg_map.get(m["baseline"]) else ""
-            lines.append(f"| {m['baseline']}{mark} | {m['cosine']} | {m['js']} | "
-                         f"{'✅' if m['modeMatch'] else '❌'} | {m['pct']}% |")
-        if deg_map and any(deg_map.get(m["baseline"]) for m in (d.get("matches") or [])[:6]):
-            lines.append("\n- ⚠️ `退化` 指该官方基线只有 1–3 个取值（单一数值占比 ≥95%），"
-                         "任何偏爱某个数字的渠道都会「像」它，不能作为替换证据。")
-        if h.get("replaced_by"):
-            lines.append(f"\n- 🚨 另一基线高出 ≥0.5 个百分点：**{h['replaced_by']}**")
-        if h.get("degenerate"):
-            lines.append(f"- 已排除的退化基线：{', '.join(h['degenerate'])}（不作为替换判据）")
-    else:
-        lines.append(f"- 失败：{h.get('line')}")
-
-    lines += ["", "### 2. ccfingerprint", ""]
-    if c.get("ok"):
-        lines += [
-            f"- 可信度 **{c['score']}** → **{c['verdict']}**（level={c.get('level')}）",
-            f"- 声称：`{c.get('claimed')}`；实际返回：`{c.get('returned')}`",
-            f"- 能力通过率：{c.get('cap')}%（{c.get('cap_label')}）；推断知识截止：{c.get('cutoff')}"
-            f"（{c.get('cutoff_next')} 起未知）",
-        ]
-        if c.get("flags"):
-            lines.append(f"- flags：{', '.join(map(str, c['flags'][:8]))}")
-    else:
-        lines.append(f"- 失败：{c.get('line')}")
-
-    lines += ["", "### 3. Dubias 数字指纹（闭集排序）", ""]
+    lines += ["", "## 三、明细", "", "### 1. Dubias 数字指纹（闭集排序）", ""]
     if du.get("ok"):
         lines += [f"- 声称模型排名 **第 {du.get('claimed_rank')}**，最像 `{du.get('top')}`，"
                   f"置信度 {du.get('score')}",
                   f"- 参考库修订：{du.get('built_at')}"]
         lines += ["", "| 候选 | 置信度 |", "|---|---|"]
-        for c_ in du.get("candidates", [])[:5]:
-            lines.append(f"| {c_.get('identity')} | {c_.get('confidence')} |")
+        for cand in du.get("candidates", [])[:5]:
+            lines.append(f"| {cand.get('identity')} | {cand.get('confidence')} |")
     else:
         lines.append(f"- 未给出排序：{du.get('line')}")
         if du.get("note"):
             lines.append(f"  - {du['note']}")
 
-    lines += ["", "### 4. veridrop", ""]
-    if v.get("ok"):
+    lines += ["", "### 2. ccfingerprint", ""]
+    if c.get("ok"):
         lines += [
-            f"- 总分 **{v['score']}/100** → **{v['verdict']}**（{v.get('tier') or ''}）",
+            f"- 可信度 **{c['score']}** → **{c['verdict']}**（level={c.get('level')}）",
+            f"- 声称：`{c.get('claimed')}`；实际返回：`{c.get('returned') or '—'}`",
+            f"- 能力通过率：{c.get('cap')}%（{c.get('cap_label')}）；推断知识截止：{c.get('cutoff')}"
+            f"（{c.get('cutoff_next')} 起未知）",
         ]
-        if v.get("baseline_total") is not None:
-            lines.append(f"- 官方基线 {v['baseline_total']} vs 渠道 {v['relay_total']}，"
-                         f"最高严重度：`{v.get('severity')}`")
-        if v.get("failed"):
-            lines.append("- 未达标项：")
-            lines += [f"  - {f['name']}：{f['score']}（{f.get('status')}）" for f in v["failed"]]
-        if v.get("skipped_detectors"):
-            lines.append("- 跳过（不计分，既不是通过也不是失败）："
-                         + "、".join(v["skipped_detectors"]))
-        if v.get("compare_summary"):
-            lines.append(f"- 对比摘要：{v['compare_summary']}")
-        if v.get("note"):
-            lines.append(f"- ℹ️ {v['note']}")
+        audio = c.get("audio") or {}
+        if audio:
+            lines.append(f"- 音频探针（实验性）：{audio.get('status')}，"
+                         f"{audio.get('passed')}/{audio.get('total')}")
+        if c.get("flags"):
+            lines.append(f"- flags：{', '.join(map(str, c['flags'][:8]))}")
     else:
-        lines.append(f"- 失败：{v.get('line')}")
+        lines.append(f"- 失败：{c.get('line')}")
+
+    lines += ["", "### 3. ccfingerprint iq（降智 / 思考强度）", ""]
+    if iq.get("ok"):
+        pr = iq.get("pass_rate") or {}
+        rs = iq.get("reasoning") or {}
+        lines += [
+            f"- 结论：**{iq.get('label')}**（{iq.get('verdict')}），得分 **{iq.get('score')}/100**",
+            f"- 正确率：easy {pr.get('easy')} · medium {pr.get('medium')} · hard {pr.get('hard')}",
+            f"- 难题 reasoning_tokens 中位数：{rs.get('median_hard')}"
+            f"（reported={rs.get('reported')}, zero_share={rs.get('zero_share')}）",
+            f"- seed：{iq.get('seed')} · level：{iq.get('level')}",
+        ]
+        ec = iq.get("effort_check")
+        if ec:
+            lines.append(f"- 思考强度对照（{ec.get('effort')} vs low）："
+                         f"reasoning_tokens 中位数 {ec.get('high')} / {ec.get('low')}"
+                         f"（ratio={ec.get('ratio')}，{ec.get('pairs')} 题）")
+        if iq.get("baseline"):
+            lines.append("- 已使用同 seed 的官方基线做对比。")
+        if iq.get("flags"):
+            lines.append("- flags：")
+            for f in iq["flags"][:12]:
+                if isinstance(f, dict):
+                    tag = "**强** " if f.get("strong") else ("备注 " if f.get("note") else "")
+                    lines.append(f"  - {tag}{f.get('message') or f.get('kind')}")
+                else:
+                    lines.append(f"  - {f}")
+    else:
+        lines.append(f"- {iq.get('line') or '已跳过'}")
 
     lines += ["", "## 四、原始文件", ""]
-    for name in ("hlwy.json", "dubias.json", "ccfp-report.json", "ccfp-verdict.json", "ccfp-verdict.md",
-                 "veridrop.json", "veridrop-compare.json",
-                 "hlwy.log", "ccfp.log", "veridrop.log", "veridrop-compare.log"):
-        if (out_dir / name).exists():
-            lines.append(f"- `{name}`")
+    for f in sorted(out_dir.iterdir()):
+        if f.is_file() and f.name not in ("report.md", "summary.json", "meta.json"):
+            lines.append(f"- `{f.name}`")
 
     lines += ["", "---", "",
-              "**边界说明**：四路都是黑盒统计推断，不是密码学证明。"
-              "hlwy 的判定依赖官方基线、ccfp 依赖内置知识表、veridrop 的签名项只证明"
-              "「请求到了 Anthropic」而非具体档位。单次异常请换时段复测。", ""]
+              "**边界说明**：Dubias 是分布指纹的闭集排序，ccfingerprint 是能力/知识/思考强度探针；"
+              "两者都是黑盒统计推断，不是密码学证明。单次异常请换时段复测；"
+              "有官方 key 时用同请求、同 seed 的官方对照。若模型不在 Dubias 的参考库里，"
+              "排序仍可能给出某个 top 候选 —— 别只凭一次结果定罪。", ""]
 
     path = out_dir / "report.md"
     path.write_text("\n".join(lines), encoding="utf-8")
@@ -700,11 +667,16 @@ def reparse(a) -> int:
     aa.model = a.model or meta.get("model") or grab("模型") or "?"
     aa.key = ""
     aa.key_masked = meta.get("key_masked") or grab("Key")
-    aa.rounds = meta.get("rounds", "?")
     aa.runs = meta.get("runs", "?")
     aa.quick = meta.get("quick", False)
-    aa.long_context = meta.get("long_context", False)
     aa.official_key = meta.get("official_key")
+    aa.iq = meta.get("iq", True)
+    aa.iq_level = meta.get("iq_level") or ("quick" if aa.quick else "standard")
+    aa.iq_rounds = meta.get("iq_rounds", 1)
+    aa.iq_seed = meta.get("iq_seed")
+    aa.reasoning_effort = meta.get("reasoning_effort")
+    aa.effort_check = meta.get("effort_check", False)
+    aa.audio = meta.get("audio", False)
 
     api = meta.get("api") or (re.search(r"- 协议：\*\*([a-z]+)\*\*", head).group(1)
                              if re.search(r"- 协议：\*\*([a-z]+)\*\*", head) else "anthropic")
@@ -717,49 +689,54 @@ def reparse(a) -> int:
         if ccfp_v:
             verdict_file.write_text(json.dumps(ccfp_v, ensure_ascii=False, indent=2), encoding="utf-8")
 
-    res = {
-        "hlwy": {"data": load_json(d / "hlwy.json")},
-        "dubias": {"data": load_json(d / "dubias.json")},
-        "ccfp": {"verdict": ccfp_v},
-        "veridrop": {"data": load_json(d / "veridrop.json"),
-                     "compare": load_json(d / "veridrop-compare.json"),
-                     "cmp_note": None},
-        "_skip": set(),
-    }
+    iq_v = load_json(d / "ccfp-iq-verdict.json")
+    iq_report = load_json(d / "ccfp-iq-report.json") or {}
+    iq_skipped = not (d / "ccfp-iq-verdict.json").exists() and not (d / "ccfp-iq-report.json").exists()
+
     pre = preflight(aa, api)
-    h = summarize_hlwy(res["hlwy"].get("data"))
-    du = summarize_dubias(res["dubias"].get("data"))
+    du = summarize_dubias(load_json(d / "dubias.json"))
     c = summarize_ccfp(ccfp_v)
-    v = summarize_veridrop(res["veridrop"].get("data"), res["veridrop"].get("compare"))
-    report = build_report(aa, api, api_reason, res, h, c, v, du, pre, d)
+    iq = summarize_ccfp_iq(iq_v, iq_report, iq_skipped)
+    report = build_report(aa, api, api_reason, c, du, iq, pre, d)
     (d / "summary.json").write_text(json.dumps(
         {"target": aa.base_url, "model": aa.model, "api": api,
-         "model_support": pre, "hlwy": h, "dubias": du, "ccfp": c, "veridrop": v},
+         "model_support": pre, "dubias": du, "ccfp": c, "ccfp_iq": iq},
         ensure_ascii=False, indent=2), encoding="utf-8")
     print(f"已重算：{report}")
-    print(f"  hlwy {h.get('score')}% · dubias {du.get('verdict')} · "
-          f"ccfp {c.get('score')} · veridrop {v.get('score')}")
+    print(f"  dubias {du.get('verdict')} · ccfp {c.get('score')} · ccfp iq {iq.get('score')}")
     return 0
 
 
 def main() -> int:
     p = argparse.ArgumentParser(
-        description="Veridict：四路交叉的中转站模型验判（Dubias + hlwy + ccfingerprint + veridrop）")
+        description="Veridict：中转站模型验判（Dubias 数字指纹 + ccfingerprint 能力/降智/思考强度）")
     p.add_argument("--base-url")
     p.add_argument("--model")
     p.add_argument("--key", default=os.environ.get("DETECT_KEY"))
-    p.add_argument("--api", choices=["auto", "anthropic", "openai"], default="auto")
-    p.add_argument("--rounds", type=int, default=300,
-                   help="hlwy 采样数。默认 300；低于 150 结论不稳")
-    p.add_argument("--runs", type=int, default=3, help="ccfp 重复轮数（查轮换路由）")
-    p.add_argument("--quick", action="store_true", help="快速模式：ccfp 减半、veridrop standard")
-    p.add_argument("--long-context", action="store_true", help="veridrop 追加长上下文探测（贵）")
-    p.add_argument("--veridrop-baseline", default=None,
-                   help="veridrop 比对用的官方基线 JSON（默认在 data/baselines 里按模型名找）")
-    p.add_argument("--official-key", default=None, help="官方 key，用于 ccfp 基线对比")
+    p.add_argument("--api", choices=["auto", "anthropic", "openai", "responses"], default="auto",
+                   help="接口协议；GPT-6.3 Astra 的官方路径是 responses")
+    p.add_argument("--runs", type=int, default=3, help="ccfingerprint probe 重复轮数（查轮换路由）")
+    p.add_argument("--quick", action="store_true",
+                   help="快速模式：ccfp probe 减半，ccfp iq 用 quick 档")
+    p.add_argument("--audio", action="store_true",
+                   help="ccfp probe 加实验性音频探针（需要 --api responses）")
+    p.add_argument("--official-key", default=None, help="官方 key，用于 ccfp 官方 vs 渠道基线对比")
     p.add_argument("--official-base-url", default=None)
-    p.add_argument("--official-api", choices=["anthropic", "openai"], default=None)
-    p.add_argument("--skip", default="", help="逗号分隔：hlwy,dubias,ccfp,veridrop")
+    p.add_argument("--official-api", choices=["anthropic", "openai", "responses"], default=None)
+    p.add_argument("--iq", action=argparse.BooleanOptionalAction, default=True,
+                   help="跑 ccfp iq 降智 / 思考强度检测（默认开；--no-iq 关）")
+    p.add_argument("--iq-level", choices=["quick", "standard", "full"], default=None,
+                   help="ccfp iq 题量；默认 standard（--quick 时 quick）")
+    p.add_argument("--iq-rounds", type=int, default=1, help="ccfp iq 轮数，抓间歇性降智")
+    p.add_argument("--iq-seed", type=int, default=None,
+                   help="ccfp iq 出题 seed；有官方基线时用同一个 seed")
+    p.add_argument("--iq-baseline", default=None, metavar="REPORT",
+                   help="ccfp iq 的官方基线报告 JSON（与 --iq-seed 同题）")
+    p.add_argument("--reasoning-effort", default=None,
+                   help="思考强度（如 low/medium/high/xhigh/max）；发给 ccfp iq")
+    p.add_argument("--effort-check", action="store_true",
+                   help="用 low 复跑难题，检测中转是否忽略 reasoning effort（需 high/xhigh/max）")
+    p.add_argument("--skip", default="", help="逗号分隔：dubias,ccfp,iq")
     p.add_argument("--reparse", default=None, metavar="DIR",
                    help="不联网，仅用该目录里已保存的 JSON 重建报告")
     p.add_argument("--list-models", action="store_true",
@@ -782,10 +759,28 @@ def main() -> int:
 
     if not a.base_url or not a.model:
         sys.exit("缺少 --base-url / --model")
-    if a.quick and a.rounds == 300:
-        a.rounds = 120
     if not a.key:
         sys.exit("缺少 --key（或环境变量 DETECT_KEY）")
+
+    if a.iq_level is None:
+        a.iq_level = "quick" if a.quick else "standard"
+    if a.effort_check and a.reasoning_effort not in ("high", "xhigh", "max"):
+        sys.exit("--effort-check 需要 --reasoning-effort 为 high / xhigh / max")
+    if not a.iq and (a.reasoning_effort or a.effort_check or a.iq_baseline):
+        sys.exit("--reasoning-effort / --effort-check / --iq-baseline 需要 --iq（你可能传了 --no-iq）")
+    iq_baseline: Path | None = None
+    if a.iq_baseline:
+        iq_baseline = Path(a.iq_baseline).expanduser().resolve()
+        if not iq_baseline.is_file():
+            sys.exit(f"--iq-baseline 文件不存在：{iq_baseline}")
+        if a.iq_seed is None:
+            bdata = load_json(iq_baseline) or {}
+            if isinstance(bdata.get("seed"), int):
+                a.iq_seed = bdata["seed"]
+                print(f"▶ 用基线里的 seed={a.iq_seed} 出题")
+    if a.iq and a.official_key and a.iq_seed is None and not a.iq_baseline:
+        a.iq_seed = random.randint(1, 2147483647)
+
     SECRETS.append(a.key)
     if a.official_key:
         SECRETS.append(a.official_key)
@@ -797,9 +792,11 @@ def main() -> int:
 
     (out_dir / "meta.json").write_text(json.dumps({
         "base_url": a.base_url, "model": a.model, "api": None,
-        "key_masked": mask(a.key), "rounds": a.rounds, "runs": a.runs,
-        "quick": a.quick, "long_context": a.long_context,
-        "official_key": bool(a.official_key),
+        "key_masked": mask(a.key), "runs": a.runs, "quick": a.quick,
+        "iq": a.iq, "iq_level": a.iq_level, "iq_rounds": a.iq_rounds, "iq_seed": a.iq_seed,
+        "reasoning_effort": a.reasoning_effort, "effort_check": a.effort_check,
+        "audio": a.audio, "official_key": bool(a.official_key),
+        "official_api": a.official_api, "official_base_url": a.official_base_url,
         "created_at": datetime.now().isoformat(timespec="seconds"),
     }, ensure_ascii=False, indent=2), encoding="utf-8")
 
@@ -813,60 +810,76 @@ def main() -> int:
     print(f"▶ 目标 {a.base_url} · 模型 {a.model} · 协议 {api}（{api_reason}）")
     print(f"▶ 输出目录 {out_dir}")
 
+    if a.audio and api != "responses":
+        sys.exit("--audio 需要 --api responses（当前协议 %s）：GPT-6.3 的音频探针走 Responses API" % api)
+
     pre = preflight(a, api)
     for name, info in pre.items():
         mark = "✅" if info.get("known") else "⚠️ "
         print(f"   {mark} {name:<12} {info.get('detail')}")
 
     skip = {s.strip() for s in a.skip.split(",") if s.strip()}
-    res: dict = {}
+    run_iq = a.iq and "ccfp" not in skip and "iq" not in skip
+    if a.iq and not run_iq:
+        print("▶ ccfingerprint iq 已跳过（--skip）")
+    elif not a.iq:
+        print("▶ ccfingerprint iq 已跳过（--no-iq）")
 
-    if "hlwy" not in skip:
-        print("▶ [1/4] hlwy 随机数指纹 ...")
-        res["hlwy"] = run_hlwy(a, api, out_dir)
+    res: dict = {}
     if "dubias" not in skip:
-        print("▶ [2/4] Dubias 数字指纹 ...")
+        print("▶ Dubias 数字指纹 ...")
         res["dubias"] = run_dubias(a, api, out_dir)
     if "ccfp" not in skip:
-        print("▶ [3/4] ccfingerprint ...")
+        print("▶ ccfingerprint 能力/知识/身份 ...")
         res["ccfp"] = run_ccfp(a, api, out_dir)
-    if "veridrop" not in skip:
-        print("▶ [4/4] veridrop ...")
-        res["veridrop"] = run_veridrop(a, api, out_dir)
 
-    res["_skip"] = skip
-    res.setdefault("hlwy", {"data": None})
+    if run_iq and iq_baseline is None and a.official_key:
+        print("▶ ccfp iq 官方基准（同 seed）...")
+        off = run_ccfp_iq(a, api, out_dir, official=True)
+        cand = out_dir / "ccfp-iq-official.json"
+        if cand.exists():
+            iq_baseline = cand
+        else:
+            print("   ⚠️ 官方 iq 基线没跑出来，本次不做 iq 对照")
+
+    if run_iq:
+        print("▶ ccfingerprint iq 降智 / 思考强度 ...")
+        res["ccfp_iq"] = run_ccfp_iq(a, api, out_dir, baseline=iq_baseline)
+
     res.setdefault("dubias", {"data": None})
     res.setdefault("ccfp", {"verdict": None})
-    res.setdefault("veridrop", {"data": None, "compare": None})
+    res.setdefault("ccfp_iq", {"verdict": None, "report": None})
 
-    h = summarize_hlwy(res["hlwy"].get("data"), "hlwy" in skip)
-    c = summarize_ccfp(res["ccfp"].get("verdict"), "ccfp" in skip)
-    v = summarize_veridrop(res["veridrop"].get("data"), res["veridrop"].get("compare"),
-                           "veridrop" in skip, res["veridrop"].get("cmp_note"))
     du = summarize_dubias(res["dubias"].get("data"), "dubias" in skip)
-    report = build_report(a, api, api_reason, res, h, c, v, du, pre, out_dir)
+    c = summarize_ccfp(res["ccfp"].get("verdict"), "ccfp" in skip)
+    iq = summarize_ccfp_iq(res["ccfp_iq"].get("verdict"), res["ccfp_iq"].get("report"),
+                           not run_iq)
+    report = build_report(a, api, api_reason, c, du, iq, pre, out_dir)
 
     summary = {"target": a.base_url, "model": a.model, "api": api,
-               "model_support": pre, "hlwy": h, "dubias": du, "ccfp": c, "veridrop": v}
+               "model_support": pre, "dubias": du, "ccfp": c, "ccfp_iq": iq}
     (out_dir / "summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2),
                                           encoding="utf-8")
 
-    hlwy_log = (out_dir / "hlwy.log")
-    if hlwy_log.exists() and "model_not_found" in hlwy_log.read_text(encoding="utf-8", errors="ignore"):
+    found_not_found = False
+    for logfile in sorted(out_dir.glob("*.log")):
+        if "model_not_found" in logfile.read_text(encoding="utf-8", errors="ignore"):
+            found_not_found = True
+            break
+    if found_not_found:
         print("\n⚠️  渠道报 model_not_found：模型名不对。用 --list-models 查实际 id 再重跑。")
 
     print("\n" + "=" * 62)
-    for label, s, unit in (("hlwy 指纹", summary["hlwy"], "%"),
-                           ("dubias 指纹", summary["dubias"], ""),
+    for label, s, unit in (("dubias 指纹", summary["dubias"], ""),
                            ("ccfingerprint", summary["ccfp"], ""),
-                           ("veridrop", summary["veridrop"], "/100")):
+                           ("ccfingerprint iq", summary["ccfp_iq"], "/100")):
         if s.get("skipped"):
-            print(f"  {label:<16} {'跳过':<8}")
+            print(f"  {label:<20} {'跳过':<8}")
         elif s.get("ok"):
-            print(f"  {label:<16} {str(s.get('score')) + unit:<8} {s.get('verdict') or ''}")
+            tail = s.get("label") or s.get("verdict") or ""
+            print(f"  {label:<20} {str(s.get('score')) + unit:<8} {tail}")
         else:
-            print(f"  {label:<16} {'失败':<8} {s.get('line') or ''}")
+            print(f"  {label:<20} {'失败':<8} {s.get('line') or ''}")
     print("=" * 62)
     print(f"报告：{report}")
     return 0

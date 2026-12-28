@@ -38,3 +38,7 @@ ccfp-verdict.md
 ccfp-compare.md
 ccfp-verdict.html
 ccfp-runs/
+ccfp-records/
+ccfp-baseline.md
+ccfp-baselines/*.last.json
+ccfp-baselines/.community.json

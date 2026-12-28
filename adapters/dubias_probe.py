@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Dubias / lm-detector 适配器（MIT，Ikaleio/lm-detector）
 
-和 hlwy 同一类方法（让模型写 1–355 的整数，比对分布指纹），但工程化程度更高：
-  * 参考库覆盖 83 个参考身份，含 claude-opus-5.5（库修订 2026-12-08）
+让模型写 1–355 的整数，比对分布指纹：
+  * 参考库覆盖 83 个参考身份（库修订 2026-12-14）
   * 闭集排序 + 校准过的置信度（留出集 154/168 完全命中）
   * 三种协议：Anthropic Messages / OpenAI Chat Completions / Responses
   * 可选分词器探测

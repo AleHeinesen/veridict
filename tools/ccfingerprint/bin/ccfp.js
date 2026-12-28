@@ -6,9 +6,12 @@ import { verify } from '../src/verify.js';
 import { probe } from '../src/probe.js';
 import { compare } from '../src/compare.js';
 import { run } from '../src/run.js';
+import { notifyTest } from '../src/notify.js';
 import { history } from '../src/history.js';
 import { iq } from '../src/iq.js';
 import { models } from '../src/models.js';
+import { baselinePin, baselineCheck, baselineShow } from '../src/baseline.js';
+import { communitySubmit, communityCompare } from '../src/community-client.js';
 import { readFileSync } from 'fs';
 import { fileURLToPath } from 'url';
 import { dirname, join } from 'path';
@@ -38,16 +41,19 @@ program
   });
 
 const verdictOptions = (cmd, outputDefault) => cmd
-  .option('--lang <language>', 'Language (zh, en)', 'zh')
+  .option('--lang <language>', 'Language (zh, en); verify follows the report\'s language by default, probe uses zh')
   .option('--output <path>', 'Markdown output file / Markdown 输出文件', outputDefault)
   .option('--baseline <report>', 'Reference report from the official API / 官方接口的基准报告')
   .option('--json', 'Print a JSON verdict instead of Markdown / 输出 JSON', false)
   .option('--html <path>', 'Also save a self-contained, shareable HTML report / 另存一份可分享的 HTML 报告')
-  .option('--fail-under <score>', 'Exit with code 2 if the confidence is below this score / 可信度低于该值时退出码为 2');
+  .option('--fail-under <score>', 'Exit with code 2 if the confidence is below this score / 可信度低于该值时退出码为 2')
+  .option('--record <file>', 'Where to save the self-test record (verdict + every question and answer); default ccfp-records/<time>-<model>.md next to --output / 自测记录保存位置')
+  .option('--no-record', 'Do not save the self-test record / 不保存自测记录');
 
 verdictOptions(program
   .command('verify [report]')
   .description('Score a fingerprint report deterministically / 对指纹报告进行本地确定性评分'), 'ccfp-verdict.md')
+  .option('--no-crosscheck', 'Do not print the text for a cross-check by another model (it stays in the record) / 不打印交叉判断文本')
   .action(async (report, options) => {
     await verify(report, options);
   });
@@ -57,10 +63,12 @@ verdictOptions(program
   .description('Probe an API endpoint directly (OpenAI-compatible, Anthropic or Gemini) / 直接探测 API 端点')
   .requiredOption('--base-url <url>', 'Endpoint base URL, e.g. https://relay.example.com/v1')
   .requiredOption('--model <id>', 'Model ID to request, e.g. claude-opus-5-5')
-  .option('--api <protocol>', 'openai (/v1/chat/completions), anthropic (/v1/messages) or gemini (native generateContent)', 'openai')
+  .option('--api <protocol>', 'openai (/v1/chat/completions), responses (/v1/responses), anthropic (/v1/messages) or gemini (native generateContent)', 'openai')
   .option('--api-key-env <name>', 'Environment variable holding the API key (fallback: OPENAI_API_KEY / ANTHROPIC_API_KEY / GEMINI_API_KEY)', 'CCFP_API_KEY')
   .option('--quick', 'Quick probe set: about half the requests / 快速模式，请求数约减半', false)
   .option('--runs <n>', 'Repeat the probe set n times to catch rotating routing / 重复 n 轮以发现轮换路由', '1')
+  .option('--audio', 'Experimental, with --api responses: three generated beep-count audio clips; only an audio-native backend (e.g. GPT-6.3 Astra) can answer / 实验性：发送 3 段生成的蜂鸣音频，只有原生音频模型能数对', false)
+  .option('--audio-seed <n>', 'Seed for the audio clips (default: random) / 音频片段的种子')
   .option('--canary <n>', 'Identical tiny requests used to check prompt-token stability (0 = off)', '3')
   .option('--concurrency <n>', 'Parallel requests', '4')
   .option('--max-tokens <n>', 'max_tokens per request (anthropic default 2048; openai: not sent)')
@@ -68,7 +76,8 @@ verdictOptions(program
   .option('--timeout <seconds>', 'Per-request timeout', '120')
   .option('--report <path>', 'Where to save the raw report / 原始报告保存位置', 'ccfp-report.json')
   .option('--history <file>', 'Append a summary line to this JSONL file and flag changes since the last run / 追加到历史文件并检查变化')
-  .option('--fail-on-drift', 'Exit with code 2 if the endpoint changed since the last run in --history / 有变化时退出码为 2', false), 'ccfp-verdict.md')
+  .option('--fail-on-drift', 'Exit with code 2 if the endpoint changed since the last run in --history / 有变化时退出码为 2', false)
+  .option('--crosscheck', 'Also print the text for a cross-check by another model (always in the record) / 同时打印交叉判断文本', false), 'ccfp-verdict.md')
   .action(async (options) => {
     await probe(options);
   });
@@ -78,14 +87,15 @@ program
   .description('Downgrade check (降智检测): fresh reasoning tasks, reasoning tokens, long context, output cap / 检测模型是否被降智')
   .option('--base-url <url>', 'Endpoint base URL, e.g. https://api.openai.com/v1')
   .option('--model <id>', 'Model ID to request (with --grade: the model you picked in the chat app)')
-  .option('--api <protocol>', 'openai (/v1/chat/completions), anthropic (/v1/messages) or gemini (native generateContent)', 'openai')
+  .option('--api <protocol>', 'openai (/v1/chat/completions), responses (/v1/responses), anthropic (/v1/messages) or gemini (native generateContent)', 'openai')
   .option('--api-key-env <name>', 'Environment variable holding the API key (fallback: OPENAI_API_KEY / ANTHROPIC_API_KEY / GEMINI_API_KEY)', 'CCFP_API_KEY')
   .option('--level <set>', 'quick (12 tasks) | standard (23) | full (46); sheets default to quick')
   .option('--seed <n>', 'Task seed; use the same seed on the official API for a comparable baseline / 题目种子')
   .option('--rounds <n>', 'Repeat the task set n times to catch intermittent downgrades / 重复 n 轮', '1')
   .option('--context <tokens>', 'Needle-in-a-haystack prompt size, e.g. 32k or 128k; 0 = off (default by level: 8k / 32k / 100k)')
   .option('--long-output', 'Also check that a ~5k-token output is not cut short / 检查长输出是否被截断', false)
-  .option('--reasoning-effort <level>', 'Reasoning effort, e.g. high: reasoning_effort (openai), output_config.effort + adaptive thinking (anthropic), thinkingLevel (gemini)')
+  .option('--reasoning-effort <level>', 'Reasoning effort, e.g. high: reasoning_effort (openai), reasoning.effort (responses), output_config.effort + adaptive thinking (anthropic), thinkingLevel (gemini)')
+  .option('--effort-check', 'With --reasoning-effort high/xhigh/max: rerun the hard tasks at low and compare reasoning tokens, to catch endpoints that ignore the setting / 用 low 重跑难题，对比推理 token，检测接口是否忽略推理强度', false)
   .option('--thinking-budget <tokens>', 'Fixed thinking budget: older Claude models (before 4.7) and Gemini 2.5 only')
   .option('--concurrency <n>', 'Parallel requests', '4')
   .option('--max-tokens <n>', 'max_tokens per request (anthropic default 8000; openai: not sent)')
@@ -107,9 +117,98 @@ program
     await iq(options);
   });
 
+const baseline = program
+  .command('baseline')
+  .description('Pin an official result as a fixed anchor and compare every later check with it / 录制固定锚点，长期对比');
+
+const anchorDir = (cmd) => cmd.option('--dir <dir>', 'Where anchors live / 锚点目录', 'ccfp-baselines');
+
+anchorDir(baseline
+  .command('pin')
+  .description('Record an anchor: 10 rounds of fresh tasks, 121 requests at quick / 录制锚点')
+  .requiredOption('--name <name>', 'Anchor name, also the file name / 锚点名'))
+  .option('--base-url <url>', 'Endpoint base URL, ideally the official API / 最好是官方接口')
+  .option('--model <id>', 'Model ID to request')
+  .option('--api <protocol>', 'openai (default), responses, anthropic or gemini')
+  .option('--api-key-env <name>', 'Environment variable holding the API key (default CCFP_API_KEY; fallback: OPENAI_API_KEY / ANTHROPIC_API_KEY / GEMINI_API_KEY)')
+  .option('--level <set>', 'quick (12 tasks per round, default) | standard (23) | full (46)')
+  .option('--rounds <n>', 'Rounds to record, at least 6; use 20 if relays will be checked against the anchor / 录制轮数', '10')
+  .option('--reasoning-effort <level>', 'Reasoning effort, locked into the anchor / 推理强度，随锚点锁定')
+  .option('--thinking-budget <tokens>', 'Fixed thinking budget: older Claude models (before 4.7) and Gemini 2.5 only')
+  .option('--max-tokens <n>', 'max_tokens per request')
+  .option('--context <tokens>', 'Long-context prompt size, e.g. 32k; 0 = off (default by level: 8k / 32k / 100k)')
+  .option('--repin', 'Pin again under the same name; options not given come from the current anchor, which is kept / 重新录制，旧锚点保留', false)
+  .option('--note <text>', 'Free text stored with the anchor / 备注')
+  .option('--concurrency <n>', 'Parallel requests (default 4)')
+  .option('--timeout <seconds>', 'Per-request timeout (default 300)')
+  .option('--lang <language>', 'Language of the tasks and messages: zh (default) or en')
+  .option('--json', 'Print JSON', false)
+  .action(async (options) => {
+    await baselinePin(options);
+  });
+
+anchorDir(baseline
+  .command('check')
+  .description('One round of fresh tasks (13 requests at quick) against the anchor; results accumulate / 与锚点对比，结果会累积')
+  .requiredOption('--name <name>', 'Anchor name / 锚点名'))
+  .option('--base-url <url>', 'Endpoint to check (default: the anchor\'s own) / 要检查的接口，默认是锚点自己的')
+  .option('--model <id>', 'Model ID on that endpoint (default: the anchor\'s)')
+  .option('--api-key-env <name>', 'Environment variable holding the API key')
+  .option('--rounds <n>', 'Rounds in this check; more rounds find a change sooner / 本次轮数', '1')
+  .option('--community', 'Also compare with the community baseline / 同时与社区共享基准对照', false)
+  .option('--output <path>', 'Markdown output file', 'ccfp-baseline.md')
+  .option('--html <path>', 'Also save a shareable HTML report / 另存 HTML 报告')
+  .option('--json', 'Print JSON instead of Markdown', false)
+  .option('--fail-on-drift', 'Exit with code 2 when the verdict is "confirmed" / 确认下降时退出码为 2', false)
+  .option('--fail-on-suspect', 'Exit with code 2 when the verdict is "suspect" or "confirmed" / 可疑或确认时退出码为 2', false)
+  .option('--concurrency <n>', 'Parallel requests (default 4)')
+  .option('--timeout <seconds>', 'Per-request timeout (default 300)')
+  .option('--lang <language>', 'Language of the messages (zh, en); the tasks keep the anchor\'s language', 'zh')
+  .action(async (options) => {
+    await baselineCheck(options);
+  });
+
+anchorDir(baseline
+  .command('show')
+  .description('List the anchors, or show one anchor chain with its checks / 查看锚点与检查记录')
+  .option('--name <name>', 'Anchor name / 锚点名'))
+  .option('--last <n>', 'Checks to list per endpoint', '20')
+  .option('--html <path>', 'Also save a shareable HTML report / 另存 HTML 报告')
+  .option('--json', 'Print JSON instead of Markdown', false)
+  .option('--lang <language>', 'Language (zh, en)', 'zh')
+  .action((options) => {
+    baselineShow(options);
+  });
+
+const community = program
+  .command('community')
+  .description('Opt-in shared baseline: did the official side change, or only your line? / 社区共享基准（自愿）');
+
+anchorDir(community
+  .command('submit [report]')
+  .description('Preview the comment for a ccfp iq report; only --yes posts it, through your own gh / 预览提交内容，加 --yes 才会发送')
+  .option('--name <name>', 'Use the latest check of this anchor / 用这个锚点最近一次检查'))
+  .option('--yes', 'Post it as a public comment under your GitHub account / 确认提交（公开回帖）', false)
+  .option('--lang <language>', 'Language (zh, en)', 'zh')
+  .action(async (report, options) => {
+    await communitySubmit(report, options);
+  });
+
+anchorDir(community
+  .command('compare [report]')
+  .description('Compare a ccfp iq report or an anchor\'s recent checks with the community file; without either, list its groups / 与社区数据对照')
+  .option('--name <name>', 'Use this anchor\'s checks of the last 7 days / 用这个锚点最近 7 天的检查'))
+  .option('--refresh', 'Ignore the 3-hour cache', false)
+  .option('--json', 'Print JSON', false)
+  .option('--lang <language>', 'Language (zh, en)', 'zh')
+  .action(async (report, options) => {
+    await communityCompare(report, options);
+  });
+
 program
   .command('models [id]')
   .description('List the model identity table, or show how a model id resolves / 查看模型身份表，或某个模型 ID 的识别结果')
+  .option('--changes', 'List the official version-change log (with an id: only that model\'s changes) / 列出官方版本变更记录', false)
   .option('--lang <language>', 'Language (zh, en)', 'zh')
   .option('--json', 'Print JSON instead of Markdown', false)
   .action((id, options) => {
@@ -136,7 +235,8 @@ const runOptions = (cmd) => cmd
   .option('--history <file>', 'History file (default <out-dir>/history.jsonl)')
   .option('--json', 'Print JSON instead of Markdown', false)
   .option('--fail-under <score>', 'Exit with code 2 if any endpoint scores below this')
-  .option('--fail-on-drift', 'Exit with code 2 if any endpoint changed since its previous run', false);
+  .option('--fail-on-drift', 'Exit with code 2 if any endpoint changed since its previous run', false)
+  .option('--no-notify', 'Do not send the messages set up under "notify" in the config / 这次不推送');
 
 runOptions(program
   .command('run')
@@ -152,6 +252,15 @@ runOptions(program
   .option('--times <n>', 'Stop after n rounds (default: run until stopped)')
   .action(async (options) => {
     await run(options, { watch: true });
+  });
+
+program
+  .command('notify')
+  .description('Send a test message to every group set up under "notify" in the config / 给配置里的每个群发一条测试消息')
+  .requiredOption('--config <file>', 'The ccfp run / watch config file / 端点配置文件 (JSON)')
+  .option('--lang <language>', 'Language (zh, en); overrides the config')
+  .action(async (options) => {
+    await notifyTest(options);
   });
 
 program

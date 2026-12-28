@@ -57,6 +57,8 @@ describe('Claude 5 family ids', () => {
   it('resolves current model ids in the forms vendors and relays use', () => {
     const cases = {
       'Claude Opus 5.5': ['claude-opus-5-5', 'claude-opus-5-5-20260922', 'anthropic/claude-opus-5.5', 'us.anthropic.claude-opus-5-5-v1:0', 'claude-opus-5-5[1m]'],
+      'Claude Opus 5.6': ['claude-opus-5-6', 'anthropic/claude-opus-5.6', 'global.anthropic.claude-opus-5-6', 'claude-opus-5-6[1m]'],
+      'Claude Sonnet 5.6': ['claude-sonnet-5-6', 'claude-sonnet-5.6'],
       'Claude Sonnet 5.5': ['claude-sonnet-5-5', 'claude-sonnet-5.5'],
       'Claude Haiku 5.5': ['claude-haiku-5-5', 'claude-haiku-5-5-20261015'],
       'Claude Fable 5.2': ['claude-fable-5-2', 'claude-fable-5.2']
@@ -66,6 +68,7 @@ describe('Claude 5 family ids', () => {
     }
     assert.strictEqual(findIdentity('claude-opus-5', dataset)?.label, 'Claude Opus 5');
     assert.ok(!sameModel('claude-opus-5-5', 'claude-haiku-5-5', dataset));
+    assert.ok(!sameModel('claude-opus-5-6', 'claude-opus-5-5', dataset));
     assert.ok(!sameModel('claude-fable-5-2', 'claude-fable-5-1', dataset));
   });
 });
@@ -188,6 +191,31 @@ describe('ccfp run --config', () => {
       assert.strictEqual(groups.length, 3);
       assert.deepStrictEqual(groups.map((g) => g.drifted), [false, false, true]);
       assert.ok(renderHistory(groups).includes('⚠ canary'));
+    } finally {
+      relay.server.close();
+    }
+  });
+
+  it('a run flagged as changed after a logged vendor version change carries the hint into the summary', async () => {
+    const backends = { a: { answers: GOOD, divisor: 4, model: 'DeepSeek-V4.1-Flash-1214' } };
+    const relay = await startRelays(backends);
+    const dir = tmp();
+    const day = (ms) => new Date(ms).toISOString().slice(0, 10);
+    const changes = { records_up_to: day(Date.now()), changes: [{ date: day(Date.now() - 86400000), vendor: 'DeepSeek', models: ['deepseek-flash'], from: 'DeepSeek-V4.1-Flash-1017', to: 'DeepSeek-V4.1-Flash-1214', note: 'deepseek-flash now serves DeepSeek-V4.1-Flash-1214', note_zh: 'deepseek-flash 改为 DeepSeek-V4.1-Flash-1214', source: 'https://api-docs.deepseek.com/updates' }] };
+    const config = { lang: 'en', quick: true, canary: 0, out_dir: 'out', endpoints: [{ name: 'flash', base_url: `${relay.url}/a/v1`, model: 'deepseek-flash' }] };
+    try {
+      const quiet = await runOnce(config, { configDir: dir, env, changes });
+      assert.strictEqual(quiet.results[0].vendorChange, null); // first run: nothing to compare with
+      // the previous run, three days ago, still returned the old checkpoint
+      const file = path.join(dir, 'out', 'history.jsonl');
+      const [first] = readHistory(file);
+      fs.writeFileSync(file, JSON.stringify({ ...first, at: new Date(Date.now() - 3 * 86400000).toISOString(), returned_models: ['DeepSeek-V4.1-Flash-1017'] }) + '\n');
+      const r = await runOnce(config, { configDir: dir, env, changes });
+      const x = r.results[0];
+      assert.ok(x.drift.some((d) => d.kind === 'model-field'));
+      assert.strictEqual(x.vendorChange.route, 'other'); // a local relay
+      assert.match(r.summary, /- flash: \[厂商换版本 \/ vendor version change\] \d{4}-\d{2}-\d{2} DeepSeek：deepseek-flash 改为 DeepSeek-V4\.1-Flash-1214/);
+      assert.match(r.summary, /The previous run was before the vendor's version change; this difference can't be attributed to the vendor or to the route\./);
     } finally {
       relay.server.close();
     }

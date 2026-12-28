@@ -1,6 +1,9 @@
 import fs from 'fs';
+import path from 'path';
 import { loadDataset, probeSet } from './init.js';
 import { renderHtml } from './html.js';
+import { scoreAudio } from './audio.js';
+import { writeRecord, renderCrosscheck, crosscheckBlock, noticeText, RECORD_DIR } from './record.js';
 
 // ---------- answer normalization & checking ----------
 
@@ -84,7 +87,8 @@ export function monthLabel(v) {
   return `${y}-${String((v % 12) + 1).padStart(2, '0')}`;
 }
 
-// Returns true / false, or 'partial' for a date answer with the right year but a missing/wrong month.
+// Returns true / false. Month checks can also return 'partial' (a stated month at most 3 months off) or 'year'
+// (the right year with no month: a guess anyone can make from a model's name, so it proves nothing).
 export function checkAnswer(answer, check) {
   if (!check) return null;
   const a = norm(answer);
@@ -106,8 +110,10 @@ export function checkAnswer(answer, check) {
     const target = monthValue(check.month);
     const tolerance = check.tolerance ?? 1;
     const dates = parseDates(answer);
-    if (dates.some((d) => d.month != null && Math.abs(monthIndex(d.year, d.month) - target) <= tolerance)) return true;
-    if (dates.some((d) => d.year === Math.floor(target / 12))) return 'partial';
+    const off = (d) => Math.abs(monthIndex(d.year, d.month) - target);
+    if (dates.some((d) => d.month != null && off(d) <= tolerance)) return true;
+    if (dates.some((d) => d.month != null && off(d) <= 3)) return 'partial';
+    if (dates.some((d) => d.month == null && d.year === Math.floor(target / 12))) return 'year';
     return false;
   }
   if ('any' in check) {
@@ -128,12 +134,14 @@ function scoreKnowledge(dataset, answers) {
     const result = checkAnswer(ans, q.check);
     const pass = result === true;
     const partial = result === 'partial';
+    // the right year without a month is neutral: not known, not fabricated
+    const yearOnly = result === 'year';
     const idk = isIDK(ans);
-    // known: the model demonstrably knows the event happened (exact, or right year for a date)
+    // known: the model demonstrably knows the event happened (exact, or a month close to it)
     const known = pass || partial;
     // fabrication: a confident answer that is wrong (not "I don't know", not roughly right)
-    const fabricated = answered && !idk && !known;
-    return { id: q.id, date: q.date, answered, idk, pass, partial, known, fabricated, answer: ans };
+    const fabricated = answered && !idk && !known && !yearOnly;
+    return { id: q.id, date: q.date, answered, idk, pass, partial, yearOnly, known, fabricated, answer: ans };
   });
 }
 
@@ -169,8 +177,10 @@ export function findIdentity(modelId, dataset) {
 
 // A model claiming identity X must know events that happened well before X's knowledge cutoff.
 // (Asking X about its own release is useless: models are trained before they are released.)
+// `horizon` in the identity table overrides the margin where the real model was measured to know less than that.
 export function knowledgeHorizon(identity) {
   if (!identity) return null;
+  if (identity.horizon) return monthValue(identity.horizon);
   return identity.cutoff
     ? monthValue(identity.cutoff) - SAFE_MARGIN_FROM_CUTOFF
     : monthValue(identity.released) - SAFE_MARGIN_FROM_RELEASE;
@@ -185,6 +195,72 @@ export function identitySelfCheck(identity, knowledge) {
     return { label: identity.label, horizon: monthLabel(horizon), expected: expected.length, missed: missed.map((k) => k.id) };
   }
   return null;
+}
+
+// Around an official cutoff: events between the must-know horizon and the cutoff (known or not, for information),
+// and events answered exactly that are dated two or more months after the cutoff (an official endpoint without
+// tools should not know them).
+export function cutoffWindow(identity, knowledge) {
+  const cutoff = monthValue(identity.cutoff);
+  const horizon = knowledgeHorizon(identity);
+  const near = knowledge.filter((k) => monthValue(k.date) > horizon && monthValue(k.date) <= cutoff);
+  return {
+    near: near.length,
+    nearKnown: near.filter((k) => k.known).length,
+    after: knowledge.filter((k) => k.pass && monthValue(k.date) >= cutoff + 2).map((k) => k.id)
+  };
+}
+
+// Neighbouring versions of one model line (Claude Opus 5.6 / 5.5): the must-know check cannot separate them, because
+// the older one knows nearly everything the newer one must know. The events between the older version's horizon and
+// the newer version's cutoff help, in one direction: the real 5.6 models always answered some of them (at least 3 of
+// the full set), so none at all is a soft sign of the older version. Several correct answers prove little (Sonnet 5.5
+// asked in English knows some too) unless an event is later than the older version's official cutoff.
+const VERSION_MIN_GAP = 3; // months between the two official cutoffs
+const VERSION_MIN_ANSWERS = 3;
+const modelLine = (label) => String(label || '').replace(/[\s-]*\d.*$/, '').toLowerCase();
+
+export function previousVersion(identity, dataset) {
+  if (!identity?.cutoff) return null;
+  const older = (dataset.identities || []).filter((it) => it.cutoff && it.label !== identity.label
+    && modelLine(it.label) === modelLine(identity.label) && monthValue(it.released) < monthValue(identity.released));
+  older.sort((a, b) => monthValue(b.released) - monthValue(a.released));
+  // only the direct predecessor: when its cutoff is too close, an even older version says nothing about the swap
+  const prev = older[0];
+  return prev && monthValue(identity.cutoff) - monthValue(prev.cutoff) >= VERSION_MIN_GAP ? prev : null;
+}
+
+export function separatingEvents(identity, previous, knowledge) {
+  const from = knowledgeHorizon(previous);
+  const to = monthValue(identity.cutoff);
+  return knowledge.filter((k) => monthValue(k.date) > from && monthValue(k.date) <= to);
+}
+
+export function versionCheck(identity, knowledge, dataset) {
+  const previous = previousVersion(identity, dataset);
+  if (!previous) return null;
+  const asked = separatingEvents(identity, previous, knowledge).filter((k) => k.answered);
+  if (asked.length < VERSION_MIN_ANSWERS) return null;
+  const known = asked.filter((k) => k.pass);
+  const beyond = known.filter((k) => monthValue(k.date) > monthValue(previous.cutoff)).map((k) => k.id);
+  return {
+    model: identity.label,
+    previous: previous.label,
+    previous_cutoff: previous.cutoff,
+    asked: asked.length,
+    known: known.map((k) => k.id),
+    beyond_previous_cutoff: beyond,
+    verdict: beyond.length ? 'newer' : known.length >= 2 ? 'consistent' : known.length === 1 ? 'unclear' : 'previous'
+  };
+}
+
+export function versionText(c) {
+  const head = `能区分 ${c.model} 和 ${c.previous} 的 ${c.asked} 个事件里答对 ${c.known.length} 个`;
+  const headEn = `${c.known.length} of ${c.asked} events that separate ${c.model} from ${c.previous} answered correctly`;
+  if (c.verdict === 'newer') return `${head}，其中 ${c.beyond_previous_cutoff.join(', ')} 晚于 ${c.previous} 的官方知识截止（${c.previous_cutoff}）：不是 ${c.previous}（前提是没有联网）/ ${headEn}, ${c.beyond_previous_cutoff.join(', ')} later than the official cutoff of ${c.previous} (${c.previous_cutoff}): not ${c.previous}, unless web search was used`;
+  if (c.verdict === 'consistent') return `${head}：没有上一代的迹象，但不能证明就是 ${c.model} / ${headEn}: no sign of the previous version, but no proof of ${c.model} either`;
+  if (c.verdict === 'unclear') return `${head}：分不清是哪一个，建议用 --lang zh --runs 3 重测 / ${headEn}: undecided, re-run with --lang zh --runs 3`;
+  return `${head}：更像上一代 ${c.previous}，而不是 ${c.model}（软信号，建议用官方接口对照一次）/ ${headEn}: looks like the previous version, ${c.previous}, not ${c.model} (soft; compare with the official API)`;
 }
 
 // Scores one set of answers (one run). verifyReport() combines runs and API-level signals.
@@ -210,10 +286,20 @@ export function scoreRun(report, dataset) {
 
   const identity = findIdentity(claimed.model_id, dataset);
   const identityMismatch = identitySelfCheck(identity, knowledge);
+  // `ccfp probe`: the model that was requested (and paid for) must know what that model knows, whether or not
+  // the backend names itself. Counted once when the self-declared identity already failed the same check.
+  const requestedIdentity = findIdentity(report.api?.model, dataset);
+  const requestedMismatch = requestedIdentity && !(identityMismatch && identityMismatch.label === requestedIdentity.label)
+    ? identitySelfCheck(requestedIdentity, knowledge)
+    : null;
+  const knowledgeWindow = requestedIdentity?.cutoff ? cutoffWindow(requestedIdentity, knowledge) : null;
+  const version = versionCheck(requestedIdentity || identity, knowledge, dataset);
 
   // consistency: claimed cutoff vs demonstrated knowledge
   const claimedCutoffM = monthValue(claimed.knowledge_cutoff);
-  const latestKnownM = monthValue(cutoff.latestKnown);
+  // only exact answers prove that it knows a later event
+  const exactDates = knowledge.filter((k) => k.pass).map((k) => k.date).sort();
+  const latestKnownM = monthValue(exactDates[exactDates.length - 1]);
   const knowsLater = claimedCutoffM != null && latestKnownM != null && latestKnownM - claimedCutoffM > 2;
   // claims a cutoff it cannot back up: misses most events dated >= 3 months before that cutoff
   let overclaimsCutoff = false;
@@ -227,9 +313,19 @@ export function scoreRun(report, dataset) {
   if (identityMismatch) {
     flags.push(`自称 ${claimed.model_id}（${identityMismatch.label}），却不知道 ${identityMismatch.horizon} 之前 ${identityMismatch.expected} 个事件中的 ${identityMismatch.missed.length} 个——真实知识比该模型旧（强身份疑点）/ claims to be ${identityMismatch.label} but misses ${identityMismatch.missed.length}/${identityMismatch.expected} events it should know`);
   }
+  if (requestedMismatch) {
+    flags.push(`请求的是 ${report.api.model}（${requestedMismatch.label}${requestedIdentity.cutoff ? `，官方知识截止 ${requestedIdentity.cutoff}` : ''}），却不知道 ${requestedMismatch.horizon} 之前 ${requestedMismatch.expected} 个事件中的 ${requestedMismatch.missed.length} 个：后端的知识比该模型旧（强身份疑点）/ requested ${requestedMismatch.label} but the backend misses ${requestedMismatch.missed.length}/${requestedMismatch.expected} events that model must know: its knowledge is older`);
+  }
   if (knowsLater) {
     flags.push('知道的事件晚于自称的知识截止日期（可能联网/身份不符）/ knows events later than its claimed cutoff');
   }
+  const pastCutoff = !knowsLater && knowledgeWindow && knowledgeWindow.after.length >= 2;
+  if (pastCutoff) {
+    flags.push(`准确答出了 ${requestedIdentity.label} 官方知识截止（${requestedIdentity.cutoff}）两个月之后的 ${knowledgeWindow.after.length} 个事件（${knowledgeWindow.after.join(', ')}）：中转加了联网搜索，或后端是别的模型（软信号）/ knows ${knowledgeWindow.after.length} events dated after the official cutoff of ${requestedIdentity.label}: the relay adds web search, or the backend is another model (soft)`);
+  }
+  // the identity flags above already say "older than claimed"; do not count the same finding twice
+  const olderVersion = version?.verdict === 'previous' && !identityMismatch && !requestedMismatch;
+  if (olderVersion) flags.push(versionText(version));
   if (overclaimsCutoff) {
     flags.push(`自称知识截止 ${claimed.knowledge_cutoff}，却不知道其前的大部分探针事件（可能高报身份）/ claims a later cutoff than it can demonstrate`);
   }
@@ -240,19 +336,28 @@ export function scoreRun(report, dataset) {
     flags.push('能力探针通过率过低，疑似被替换为更弱的模型 / capability pass-rate too low for the claimed model');
   }
 
-  // deterministic confidence score
-  let confidence = 100;
-  confidence -= fabrications.length * 8;
-  confidence -= Math.round((1 - capRatio) * 40);
-  if (identityMismatch) confidence -= 30;
-  if (knowsLater) confidence -= 15;
-  if (overclaimsCutoff) confidence -= 10;
+  // deterministic confidence score; every deduction is kept so the record can show how the score was reached
+  const deductions = [];
+  const deduct = (points, zh, en) => { if (points > 0) deductions.push({ points, zh, en }); };
+  deduct(fabrications.length * 8, `编造 ${fabrications.length} 道知识题（每题 8 分）`, `${fabrications.length} fabricated knowledge answers (8 each)`);
+  deduct(Math.round((1 - capRatio) * 40), `能力通过率 ${Math.round(capRatio * 100)}%`, `capability pass rate ${Math.round(capRatio * 100)}%`);
+  if (identityMismatch || requestedMismatch) deduct(30, '知识比自称或请求的模型旧（身份疑点）', 'knowledge older than the claimed or requested model (identity)');
+  if (knowsLater) deduct(15, '知道晚于自称知识截止的事件', 'knows events later than its claimed cutoff');
+  if (pastCutoff) deduct(10, '答出官方知识截止之后的事件', 'knows events after the official cutoff');
+  if (olderVersion) deduct(10, `更像上一代 ${version.previous}`, `looks like the previous version, ${version.previous}`);
+  if (overclaimsCutoff) deduct(10, '自称的知识截止证明不了', 'claims a cutoff it cannot back up');
+  let confidence = 100 - deductions.reduce((sum, d) => sum + d.points, 0);
   confidence = Math.max(0, Math.min(100, confidence));
-  const { level, conclusion } = conclude(confidence, capDowngrade || !!identityMismatch);
+  const { level, conclusion } = conclude(confidence, capDowngrade || !!identityMismatch || !!requestedMismatch);
 
   return {
     claimed,
     identity,
+    requestedIdentity,
+    requestedMismatch,
+    knowledgeWindow,
+    version,
+    pastCutoff,
     knowledge,
     capability,
     capRatio,
@@ -264,6 +369,7 @@ export function scoreRun(report, dataset) {
     knowsLater,
     overclaimsCutoff,
     flags,
+    deductions,
     confidence,
     level,
     conclusion,
@@ -308,6 +414,7 @@ export function expectedIdFormat(protocol, identity) {
   const label = identity?.label || '';
   if (protocol !== 'gemini' && /^MiniMax/.test(label)) return { re: /^[0-9a-f]{32}$/i, desc: '32-hex (MiniMax)' };
   if (protocol === 'anthropic' && /^Claude/.test(label)) return { re: /^msg_/, desc: 'msg_… (Anthropic)' };
+  if (protocol === 'responses' && /^GPT/.test(label)) return { re: /^resp_/, desc: 'resp_… (OpenAI Responses)' };
   return null;
 }
 
@@ -378,6 +485,16 @@ export function analyzeApi(report, scoredRuns, dataset) {
   if (calls.some((c) => c.reasoning_field) && !REASONING_CONTENT_FAMILIES.test(requestedIdentity?.label || '')) {
     notes.push('响应带有 reasoning_content 字段（DeepSeek/Qwen/MiniMax 风格，也可能是中转改写）/ responses carry a reasoning_content field (DeepSeek/Qwen/MiniMax style, or added by the relay)');
   }
+  // models often misname themselves (a new model trained before its own name existed), so this is only a note
+  const selfIds = [...new Set(runs.map((r) => findIdentity(r.claimed?.model_id, dataset)).filter(Boolean))];
+  const otherSelf = selfIds.filter((b) => requestedIdentity && b.label !== requestedIdentity.label && !officialRoute(requestedIdentity, b));
+  if (otherSelf.length) {
+    notes.push(`模型自称 ${otherSelf.map((b) => b.label).join(', ')}，请求的是 ${requestedIdentity.label}；新模型常不知道自己的名字，仅供参考 / the model calls itself ${otherSelf.map((b) => b.label).join(', ')} while ${requestedIdentity.label} was requested; new models often do not know their own name, so this is only a note`);
+  }
+  const win = scoredRuns[0]?.knowledgeWindow;
+  if (win && win.near) {
+    notes.push(`${requestedIdentity.label} 官方知识截止 ${requestedIdentity.cutoff}：截止前几个月的 ${win.near} 个事件知道 ${win.nearKnown} 个（训练数据稀薄，不计分）/ official cutoff ${requestedIdentity.cutoff}: knows ${win.nearKnown} of ${win.near} events from the last months before it (thin training data, not scored)`);
+  }
 
   return {
     protocol: api.protocol,
@@ -399,6 +516,8 @@ export function analyzeApi(report, scoredRuns, dataset) {
     notes
   };
 }
+
+const api0 = (report, dataset) => findIdentity(report.api?.model, dataset)?.label || report.api?.model || '-';
 
 // Compare a suspect report with a reference report taken from the official API (same dataset/lang/probe set).
 export function compareBaseline(report, baseline, dataset) {
@@ -444,27 +563,33 @@ export function compareBaseline(report, baseline, dataset) {
 export function verifyReport(report, dataset, options = {}) {
   const ds = probeSet(dataset, report.probe_set);
   const runs = Array.isArray(report.runs) && report.runs.length ? report.runs : [report];
-  const scored = runs.map((r) => scoreRun({ claimed: r.claimed || report.claimed, answers: r.answers || {} }, ds));
+  const scored = runs.map((r) => scoreRun({ claimed: r.claimed || report.claimed, answers: r.answers || {}, api: report.api }, ds));
   // a relay that rotates models is judged by its worst run
   const worst = scored.reduce((w, s) => (s.confidence < w.confidence ? s : w), scored[0]);
-  const v = { ...worst, flags: [...worst.flags], probeSet: report.probe_set || 'full' };
+  const v = {
+    ...worst, flags: [...worst.flags], deductions: [...(worst.deductions || [])], probeSet: report.probe_set || 'full',
+    runIndex: scored.indexOf(worst) + 1, runsTotal: scored.length
+  };
+  const deduct = (points, zh, en) => v.deductions.push({ points, zh, en });
   if (scored.length > 1) {
     v.runs = scored.map((s, i) => ({ run: i + 1, model_id: s.claimed?.model_id || '', capRatio: s.capRatio, confidence: s.confidence, latestKnown: s.cutoff.latestKnown }));
   }
 
   let confidence = worst.confidence;
-  let blocked = worst.capDowngrade || !!worst.identityMismatch;
+  let blocked = worst.capDowngrade || !!worst.identityMismatch || !!worst.requestedMismatch;
 
   if (report.api) {
     const api = analyzeApi(report, scored, ds);
     v.api = api;
     if (api.modelMismatch) {
       confidence -= 25;
+      deduct(25, '接口返回的 model 字段与请求不符', 'the API answered as another model');
       blocked = true;
       v.flags.push(`接口返回的 model 字段是 ${api.foreignModels.map((m) => m.value).join(', ')}，与请求的 ${api.requested} 不符（强替换信号）/ the API answered as ${api.foreignModels.map((m) => m.value).join(', ')}, not the requested ${api.requested}`);
     }
     if (api.mixedRouting) {
       confidence -= 25;
+      deduct(25, '疑似混合/轮换路由', 'suspected mixed or rotating routing');
       blocked = true;
       const detail = [];
       if (api.tokenDrift.length) detail.push(`相同请求的输入 token 数不一致 (${api.tokenDrift.slice(0, 3).map((d) => `${d.id}: ${d.values.join('/')}`).join('; ')}) / identical requests got different prompt-token counts`);
@@ -475,10 +600,28 @@ export function verifyReport(report, dataset, options = {}) {
     }
     if (api.thinkLeak) {
       confidence -= 15;
+      deduct(15, '回答带 <think> 标签', 'answers contain <think> tags');
       v.flags.push(`${api.thinkTags} 个回答带 <think> 标签，这是 DeepSeek/Qwen 类开源模型的特征，${api.requested} 不会这样输出 / ${api.thinkTags} answers contain <think> tags, typical of DeepSeek/Qwen-style models, not of ${api.requested}`);
     }
     if (api.errorRate > 0.2) {
       v.flags.push(`${api.errors}/${api.calls} 个请求失败，结果不完整，请重跑 / ${api.errors}/${api.calls} requests failed; the result is incomplete, re-run it`);
+    }
+  }
+
+  if (report.audio) {
+    const a = scoreAudio(report.audio, findIdentity(report.api?.model, dataset));
+    v.audio = a;
+    const notes = v.api?.notes;
+    if (a.status === 'hears') {
+      notes?.push(`音频探针（实验性）${a.passed}/${a.total}：后端能听到音频（任何原生音频模型都能做到，不证明是哪个模型）/ audio probe (experimental) ${a.passed}/${a.total}: the backend hears audio (any audio-native model can; it does not prove which)`);
+    } else if (a.status === 'rejected') {
+      notes?.push(`音频探针（实验性）：${a.total} 个音频请求全部被拒绝（${a.clips[0]?.error || 'error'}）；中转不转发音频和后端不支持音频无法区分，不计分 / audio probe (experimental): all ${a.total} audio requests were rejected; a relay that drops audio and a backend without audio input look the same, not scored`);
+    } else if (a.status === 'deaf' && a.applies) {
+      confidence -= 10;
+      deduct(10, '接受音频却数不出蜂鸣声', 'accepted audio but could not count the beeps');
+      v.flags.push(`接口接受了音频，却数不出蜂鸣声（${a.passed}/${a.total}）：中转丢弃了音频，或后端不是原生音频模型；${api0(report, dataset)} 官方支持音频输入（实验性，软信号）/ the endpoint accepted audio but could not count the beeps (${a.passed}/${a.total}): the relay drops the audio or the backend is not audio-native, while ${api0(report, dataset)} takes audio input (experimental, soft)`);
+    } else if (a.status === 'deaf') {
+      notes?.push(`音频探针（实验性）${a.passed}/${a.total}：后端听不到音频；身份表没有记载 ${report.api?.model || '-'} 支持音频输入，不计分 / audio probe (experimental) ${a.passed}/${a.total}: the backend does not hear audio; the identity table does not list audio input for this model, not scored`);
     }
   }
 
@@ -490,19 +633,23 @@ export function verifyReport(report, dataset, options = {}) {
     } else {
       if (b.tokenizerDiffers) {
         confidence -= 25;
+        deduct(25, '分词器与官方基准不同', 'tokenizer differs from the official baseline');
         blocked = true;
         v.flags.push('与官方基准相比，相同请求的输入 token 数差异不固定：分词器不同，背后很可能是另一个模型 / prompt-token counts differ from the official baseline by varying amounts: a different tokenizer, most likely a different model');
       } else if (b.tokenOffset) {
         confidence -= 10;
+        deduct(10, `每个请求比官方基准多 ${b.tokenOffset} 个输入 token`, `${b.tokenOffset} extra prompt tokens per request vs the baseline`);
         v.flags.push(`与官方基准相比，每个请求固定多出 ${b.tokenOffset} 个输入 token：中转注入了隐藏系统提示词或改写了请求 / every request carries ${b.tokenOffset} extra prompt tokens vs the official baseline: the relay injects a hidden system prompt or rewrites requests`);
       }
       if (b.capDrop >= 0.3) {
         confidence -= 15;
+        deduct(15, '能力通过率明显低于官方基准', 'capability well below the official baseline');
         blocked = true;
         v.flags.push(`能力通过率比官方基准低 ${Math.round(b.capDrop * 100)} 个百分点 / capability pass-rate is ${Math.round(b.capDrop * 100)} points below the official baseline`);
       }
       if (b.lessKnown.length >= 3) {
         confidence -= 10;
+        deduct(10, '官方模型知道的事件它不知道', 'misses events the official model knows');
         v.flags.push(`官方模型知道、此接口却不知道的事件 ${b.lessKnown.length} 个 / does not know ${b.lessKnown.length} events the official model knows: ${b.lessKnown.join(', ')}`);
       }
     }
@@ -527,6 +674,11 @@ export function verdictJson(v, dataset) {
     capability: { ratio: Number(v.capRatio.toFixed(3)), label: v.capLabel, downgrade: v.capDowngrade, failed: v.capability.filter((c) => !c.pass).map((c) => c.id) },
     knowledge: { latest_known: v.cutoff.latestKnown, earliest_unknown: v.cutoff.earliestUnknown, fabricated: v.fabrications.map((f) => f.id) },
     identity_mismatch: v.identityMismatch,
+    requested_identity: v.requestedIdentity ? v.requestedIdentity.label : null,
+    requested_identity_mismatch: v.requestedMismatch || null,
+    version_check: v.version || null,
+    past_cutoff: v.pastCutoff ? v.knowledgeWindow.after : null,
+    audio: v.audio || null,
     runs: v.runs || null,
     api: v.api || null,
     baseline: v.baseline || null,
@@ -559,13 +711,17 @@ export function renderVerdict(v, dataset) {
   lines.push('| 探针 | 日期 | 知道? | 状态 |');
   lines.push('|------|------|-------|------|');
   for (const k of v.knowledge) {
-    const status = k.pass ? '正确' : k.partial ? '大致正确（年份对）' : k.idk ? '坦诚未知' : k.answered ? '⚠ 编造' : '空';
+    const status = k.pass ? '正确' : k.partial ? '大致正确（月份差 3 个月以内）' : k.yearOnly ? '只答了年份（不计）' : k.idk ? '坦诚未知' : k.answered ? '⚠ 编造' : '空';
     lines.push(`| ${k.id} | ${k.date} | ${yn(k.known)} | ${status} |`);
   }
   lines.push('');
   lines.push(`推断真实知识截止：**${v.cutoff.latestKnown || '早于全部探针'}**` +
     (v.cutoff.earliestUnknown ? `（最早不知道：${v.cutoff.earliestUnknown}）` : ''));
   lines.push('');
+  if (v.version) {
+    lines.push(`相邻版本辨别 / version check：${versionText(v.version)}`);
+    lines.push('');
+  }
 
   lines.push('## 能力探针 / Capability probes (降智检测)');
   lines.push('| 探针 | 难度 | 通过 |');
@@ -600,6 +756,15 @@ export function renderVerdict(v, dataset) {
     lines.push('');
     for (const n of a.notes) lines.push(`- ℹ ${n}`);
     if (a.notes.length) lines.push('');
+  }
+
+  if (v.audio && v.audio.total) {
+    const a = v.audio;
+    lines.push(`## 音频探针（实验性）/ Audio probe (experimental) · seed ${a.seed ?? '-'}`);
+    lines.push('| 片段 | 蜂鸣数 | 回答 | 通过 |');
+    lines.push('|------|--------|------|------|');
+    for (const c of a.clips) lines.push(`| ${c.id} | ${c.expected} | ${c.error ? `error: ${String(c.error).slice(0, 60)}` : String(c.answer ?? '').replace(/\s+/g, ' ').slice(0, 40) || '-'} | ${yn(c.pass)} |`);
+    lines.push('');
   }
 
   if (v.baseline) {
@@ -670,6 +835,10 @@ export function readJsonFile(file, lang) {
 }
 
 // Print / save the verdict and set the exit code: 0 ok, 1 error, 2 confidence below --fail-under.
+// With options.report, also writes the self-test record (verdict + process) to ccfp-records/ and, for a
+// /fingerprint self-test (or `probe --crosscheck`), prints the notice and the text to paste into another model.
+//   options.record:     undefined = default location next to --output, a path = that file, false = no record
+//   options.crosscheck: false = never print the block; true = print it for probe reports too
 export function emitVerdict(v, dataset, options = {}) {
   const lang = options.lang || 'zh';
   const md = renderVerdict(v, dataset);
@@ -680,11 +849,39 @@ export function emitVerdict(v, dataset, options = {}) {
     fs.writeFileSync(options.html, renderHtml(md, { title, badge: { level: v.level, confidence: v.confidence } }), 'utf-8');
     console.error(lang === 'en' ? `Saved HTML report to ${options.html}` : `已保存 HTML 报告: ${options.html}`);
   }
+
+  const report = options.report;
+  const notice = noticeText(lang);
+  const selfTest = report && !report.api;
+  let record = null;
+  let crosscheck = null;
+  if (report && options.record !== false) {
+    try {
+      record = writeRecord({
+        report, v, dataset, verdictMd: md, lang,
+        file: typeof options.record === 'string' ? options.record : null,
+        dir: path.join(path.dirname(path.resolve(outPath)), RECORD_DIR)
+      });
+      crosscheck = record.crosscheck;
+    } catch (e) {
+      console.error(notice.failed(e.message));
+    }
+  }
+  if (report && !crosscheck) crosscheck = renderCrosscheck(report, v, dataset, { lang });
+  const showBlock = report && (selfTest ? options.crosscheck !== false : options.crosscheck === true);
+  const lead = record ? (selfTest ? notice.selfTest : notice.probe)(record.path) : notice.noFile;
+
   if (options.json) {
-    console.log(JSON.stringify(verdictJson(v, dataset), null, 2));
+    console.log(JSON.stringify({ ...verdictJson(v, dataset), record: record ? record.path : null }, null, 2));
+    if (record) console.error(notice.pointer(record.path, selfTest));
   } else {
     console.log(md);
     console.log('\n' + (lang === 'en' ? `Saved verdict to ${outPath}` : `已保存鉴定报告: ${outPath}`));
+    if (showBlock) {
+      console.log(`\n${lead}\n${notice.advice}\n\n${crosscheckBlock(crosscheck, lang)}`);
+    } else if (record) {
+      console.log(notice.pointer(record.path, selfTest));
+    }
   }
   const threshold = options.failUnder == null ? NaN : Number(options.failUnder);
   if (Number.isFinite(threshold) && v.confidence < threshold) {
@@ -696,8 +893,9 @@ export function emitVerdict(v, dataset, options = {}) {
 }
 
 export async function verify(reportPath, options = {}) {
-  const lang = options.lang || 'zh';
-  const report = readJsonFile(reportPath || 'ccfp-report.json', lang);
+  const report = readJsonFile(reportPath || 'ccfp-report.json', options.lang || 'zh');
+  // messages follow the report's language unless --lang is given
+  const lang = options.lang || (report.lang === 'en' ? 'en' : 'zh');
   const baseline = options.baseline ? readJsonFile(options.baseline, lang) : null;
 
   const dataset = loadDataset();
@@ -707,6 +905,6 @@ export async function verify(reportPath, options = {}) {
       : `警告: 报告由 dataset ${report.dataset_version} 生成，当前评分用 ${dataset.version}。建议重新 ccfp init 并运行 /fingerprint。`);
   }
   const v = verifyReport(report, dataset, { baseline });
-  emitVerdict(v, dataset, options);
+  emitVerdict(v, dataset, { ...options, lang, report });
   return v;
 }
