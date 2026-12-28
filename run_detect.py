@@ -364,13 +364,20 @@ def summarize_dubias(d: dict | None, skipped: bool = False) -> dict:
         return re.sub(r"-z$", "", x)
 
     top = ranking[0]
-    mine = next((i for i, r in enumerate(ranking)
-                 if norm(r.get("model")) == norm(d.get("model"))), None)
+    target = norm(d.get("model"))
+    names = [norm(r.get("model")) for r in ranking]
+    mine = next((i for i, n in enumerate(names) if n == target), None)
+    if mine is None:
+        # 中转站常见的自定义后缀（如 gemini-4-neon-max / gpt-6.3-astra-max）
+        mine = next((i for i, n in enumerate(names)
+                     if n and target and (target.startswith(n + "-") or n.startswith(target + "-"))),
+                    None)
     prob = float(top.get("probability") or 0)
     return {
         "ok": True,
         "score": round(prob * 100, 1),
         "verdict": f"最像 {top.get('model')}（{round(prob * 100, 1)}%）",
+        "claimed_id": d.get("model"),
         "claimed_rank": (mine + 1) if mine is not None else None,
         "top": top.get("model"),
         "family": a.get("family_prediction_name"),
@@ -503,6 +510,9 @@ def cross_check(du: dict, c: dict, iq: dict) -> list[str]:
             notes.append(f"身份：Dubias 闭集排序第 1 名 `{top}`（{conf}%），支持宣称模型。")
         elif rank == 1:
             notes.append(f"身份：Dubias 最像 `{top}`，但置信度只有 {conf}%，证据偏弱。")
+        elif rank is None:
+            notes.append(f"身份：Dubias 参考库里没有与 `{du.get('claimed_id')}` 匹配的条目"
+                         f"（可能名称/后缀不一致），无法按名称核对；最像 `{top}`（{conf}%）。")
         else:
             notes.append(f"⚠️ 【疑似换模型】Dubias 排序否认声称模型：最像 `{top}`，"
                          f"声称模型排第 {rank}。")
@@ -592,7 +602,8 @@ def build_report(a, api, api_reason, c, du, iq, pre, out_dir) -> Path:
 
     lines += ["", "## 三、明细", "", "### 1. Dubias 数字指纹（闭集排序）", ""]
     if du.get("ok"):
-        lines += [f"- 声称模型排名 **第 {du.get('claimed_rank')}**，最像 `{du.get('top')}`，"
+        rank_txt = f"第 {du.get('claimed_rank')} 名" if du.get("claimed_rank") else "未知（参考库无同名条目）"
+        lines += [f"- 声称模型排名 **{rank_txt}**，最像 `{du.get('top')}`，"
                   f"置信度 {du.get('score')}",
                   f"- 参考库修订：{du.get('built_at')}"]
         lines += ["", "| 候选 | 置信度 |", "|---|---|"]

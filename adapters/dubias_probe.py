@@ -34,20 +34,27 @@ API_MAP = {
 }
 
 
-def summarize(result: dict, model: str) -> dict:
+def _norm(x: str) -> str:
+    return str(x or "").lower().replace(".", "-").replace("_", "-")
+
+
+def summarize(result: dict, model: str, built_at: str | None = None) -> dict:
     """把 SDK 结果压成一张能读的表。"""
     analysis = result.get("analysis") or {}
-    candidates = analysis.get("candidates") or analysis.get("ranking") or []
+    candidates = (analysis.get("results") or analysis.get("candidates")
+                  or analysis.get("ranking") or [])
+    target = _norm(model)
     named = None
-    for c in candidates:
-        ident = str(c.get("identity") or c.get("model") or c.get("name") or "")
-        if ident and model.lower().replace(".", "-") in ident.lower().replace(".", "-"):
-            named = c
+    for i, c in enumerate(candidates):
+        ident = c.get("identity") or c.get("model") or c.get("name") or ""
+        hit = _norm(ident)
+        if hit == target or (hit and (target.startswith(hit + "-") or hit.startswith(target + "-"))):
+            named = (i, c)
             break
 
     top = candidates[0] if candidates else None
     return {
-        "built_at": result.get("built_at") or analysis.get("built_at"),
+        "built_at": built_at or result.get("built_at") or analysis.get("built_at"),
         "candidates": [
             {"identity": c.get("identity") or c.get("model"),
              "confidence": c.get("confidence") or c.get("probability"),
@@ -56,8 +63,8 @@ def summarize(result: dict, model: str) -> dict:
         ],
         "top": (top or {}).get("identity") or (top or {}).get("model"),
         "top_confidence": (top or {}).get("confidence") or (top or {}).get("probability"),
-        "claimed_rank": (candidates.index(named) + 1) if named else None,
-        "claimed_confidence": named.get("confidence") if named else None,
+        "claimed_rank": (named[0] + 1) if named else None,
+        "claimed_confidence": (named[1].get("confidence") or named[1].get("probability")) if named else None,
         "evidence": analysis.get("evidence") or analysis.get("status"),
         "raw_keys": sorted(result.keys()),
     }
@@ -95,7 +102,7 @@ def main() -> int:
         "elapsed_s": round(time.time() - t0, 1),
         "library_built_at": getattr(det, "built_at", None),
         "result": result,
-        "summary": summarize(result, a.model),
+        "summary": summarize(result, a.model, det.built_at),
     }
     text = json.dumps(payload, ensure_ascii=False, indent=2)
     if a.out:
