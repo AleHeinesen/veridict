@@ -4,7 +4,7 @@
 让模型写 1–355 的整数，比对分布指纹：
   * 参考库覆盖 83 个参考身份（库修订 2026-12-14）
   * 闭集排序 + 校准过的置信度（留出集 154/168 完全命中）
-  * 三种协议：Anthropic Messages / OpenAI Chat Completions / Responses
+  * 四种协议：Anthropic Messages / OpenAI Chat Completions / Responses / Gemini generateContent
   * 可选分词器探测
 
 上游形态：npm `lmfpd`、CLI `fpd`、Web lm.ikale.io、多语言 SDK。
@@ -30,6 +30,7 @@ API_MAP = {
     "anthropic": "messages",
     "openai": "chat_completions",
     "responses": "responses",
+    "gemini": "gemini",
 }
 
 

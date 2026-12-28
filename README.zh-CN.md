@@ -45,6 +45,13 @@ GPT-6.3 Astra 要走 Responses API、并验思考强度时可以这样：
 
 `--audio` 是 ccfingerprint 的实验性音频探针，只能和 `--api responses` 一起用（GPT-6.3 的音频输入是它和 GPT-6.2 的一个区分点）。
 
+Gemini 4 Neon 走 Gemini 原生协议（`--api gemini`），官方支持的 thinking level 是 LOW / MEDIUM / HIGH（默认）/ XHIGH：
+
+```bash
+./veridict --base-url https://your-relay.example.com --model gemini-4-neon --key sk-xxx \
+           --api gemini --reasoning-effort high --effort-check
+```
+
 ---
 
 ## 怎么读结果
@@ -73,7 +80,7 @@ GPT-6.3 Astra 要走 Responses API、并验思考强度时可以这样：
 | `--base-url` | 必填 | 渠道地址，带不带 `/v1` 都行 |
 | `--model` | 必填 | 渠道上的实际模型名 |
 | `--key` | 环境变量 `DETECT_KEY` | 建议用低额度测试 key |
-| `--api` | `auto` | `auto` / `anthropic` / `openai` / `responses`；auto 依次探 Messages、Chat Completions、Responses |
+| `--api` | `auto` | `auto` / `anthropic` / `openai` / `responses` / `gemini`；auto 依次探 Messages、Chat Completions、Responses、Gemini generateContent |
 | `--runs` | 3 | ccfingerprint probe 重复轮数（查轮换路由） |
 | `--quick` | off | 快速模式：probe 减半，ccfp iq 用 quick 档 |
 | `--audio` | off | ccfp probe 的实验性音频探针（需要 `--api responses`） |

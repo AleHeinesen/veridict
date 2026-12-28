@@ -45,6 +45,13 @@ For GPT-6.3 Astra, use the Responses API and check reasoning effort:
 
 `--audio` is ccfingerprint's experimental audio probe and only works with `--api responses` (GPT-6.3's audio input is one way to tell it apart from GPT-6.2).
 
+Gemini 4 Neon uses the native Gemini protocol (`--api gemini`). Its official thinking levels are LOW / MEDIUM / HIGH (default) / XHIGH:
+
+```bash
+./veridict --base-url https://your-relay.example.com --model gemini-4-neon --key sk-xxx \
+           --api gemini --reasoning-effort high --effort-check
+```
+
 ---
 
 ## Reading the report
@@ -73,7 +80,7 @@ For GPT-6.3 Astra, use the Responses API and check reasoning effort:
 | `--base-url` | required | Relay base URL; with or without `/v1` |
 | `--model` | required | The model id as the relay exposes it |
 | `--key` | env `DETECT_KEY` | Use a low-quota test key |
-| `--api` | `auto` | `auto` / `anthropic` / `openai` / `responses`; auto tries Messages, then Chat Completions, then Responses |
+| `--api` | `auto` | `auto` / `anthropic` / `openai` / `responses` / `gemini`; auto tries Messages, Chat Completions, Responses, then Gemini generateContent |
 | `--runs` | 3 | ccfingerprint probe repetitions (catches rotating routing) |
 | `--quick` | off | Fast mode: halve the probe set, use iq quick level |
 | `--audio` | off | ccfp probe experimental audio probe (requires `--api responses`) |

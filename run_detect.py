@@ -56,6 +56,7 @@ OFFICIAL_BASE_URLS = {
     "anthropic": "https://api.anthropic.com",
     "openai": "https://api.openai.com/v1",
     "responses": "https://api.openai.com/v1",
+    "gemini": "https://generativelanguage.googleapis.com",
 }
 
 # 无论用哪个 python 启动，都自动切到本目录的 venv（依赖都在里面）
@@ -138,34 +139,64 @@ def step(name: str, cmd: list[str], *, cwd: Path | None = None,
 
 
 # ------------------------------------------------------------------ 协议探测
+def _fallback_api(model: str) -> str:
+    m = (model or "").lower()
+    if "claude" in m:
+        return "anthropic"
+    if "gemini" in m:
+        return "gemini"
+    return "openai"
+
+
 def probe_protocol(base_url: str, key: str, model: str, timeout: float = 30) -> tuple[str, str]:
     import httpx
     base = base_url.rstrip("/")
+
+    def joined(tail: str) -> str:
+        if base.endswith(tail):
+            return base
+        if re.search(r"/v\d+(?:alpha|beta)?(?:/openai)?$", base):
+            return base + tail
+        return base + "/v1" + tail
+
+    mid = (model or "").removeprefix("models/")
+    if ":generateContent" in base:
+        gemini_url = base
+    elif re.search(r"/v\d+(?:alpha|beta)?$", base):
+        gemini_url = f"{base}/models/{mid}:generateContent"
+    else:
+        gemini_url = f"{base}/v1beta/models/{mid}:generateContent"
+
     try:
         with httpx.Client(timeout=timeout) as c:
-            r = c.post(base + "/v1/messages",
+            r = c.post(joined("/messages"),
                        headers={"x-api-key": key, "anthropic-version": "2023-06-01"},
                        json={"model": model, "max_tokens": 1,
                              "messages": [{"role": "user", "content": "hi"}]})
             if r.status_code == 200 and ("content" in r.text or "type" in r.text):
                 return "anthropic", "探测 /v1/messages 成功"
-            r2 = c.post(base + "/v1/chat/completions",
+            r2 = c.post(joined("/chat/completions"),
                         headers={"Authorization": f"Bearer {key}"},
                         json={"model": model, "max_tokens": 1,
                               "messages": [{"role": "user", "content": "hi"}]})
             if r2.status_code == 200 and "choices" in r2.text:
                 return "openai", "探测 /v1/chat/completions 成功"
-            r3 = c.post(base + "/v1/responses",
+            r3 = c.post(joined("/responses"),
                         headers={"Authorization": f"Bearer {key}"},
                         json={"model": model, "input": "hi",
                               "max_output_tokens": 16})
             if r3.status_code == 200 and ("output" in r3.text or "response" in r3.text):
                 return "responses", "探测 /v1/responses 成功"
-            return ("anthropic" if "claude" in model.lower() else "openai",
-                    f"三种协议都未探通（{r.status_code}/{r2.status_code}/{r3.status_code}），按模型名推断")
+            r4 = c.post(gemini_url,
+                        headers={"x-goog-api-key": key},
+                        json={"contents": [{"parts": [{"text": "hi"}]}],
+                              "generationConfig": {"maxOutputTokens": 16}})
+            if r4.status_code == 200 and ("candidates" in r4.text or "promptFeedback" in r4.text):
+                return "gemini", "探测 Gemini generateContent 成功"
+            return (_fallback_api(model),
+                    f"四种协议都未探通（{r.status_code}/{r2.status_code}/{r3.status_code}/{r4.status_code}），按模型名推断")
     except Exception as e:                                        # noqa: BLE001
-        return ("anthropic" if "claude" in model.lower() else "openai",
-                f"探测异常（{type(e).__name__}），按模型名推断")
+        return (_fallback_api(model), f"探测异常（{type(e).__name__}），按模型名推断")
 
 
 # ------------------------------------------------------------------ 模型认知预检
@@ -713,7 +744,7 @@ def main() -> int:
     p.add_argument("--base-url")
     p.add_argument("--model")
     p.add_argument("--key", default=os.environ.get("DETECT_KEY"))
-    p.add_argument("--api", choices=["auto", "anthropic", "openai", "responses"], default="auto",
+    p.add_argument("--api", choices=["auto", "anthropic", "openai", "responses", "gemini"], default="auto",
                    help="接口协议；GPT-6.3 Astra 的官方路径是 responses")
     p.add_argument("--runs", type=int, default=3, help="ccfingerprint probe 重复轮数（查轮换路由）")
     p.add_argument("--quick", action="store_true",
@@ -722,7 +753,7 @@ def main() -> int:
                    help="ccfp probe 加实验性音频探针（需要 --api responses）")
     p.add_argument("--official-key", default=None, help="官方 key，用于 ccfp 官方 vs 渠道基线对比")
     p.add_argument("--official-base-url", default=None)
-    p.add_argument("--official-api", choices=["anthropic", "openai", "responses"], default=None)
+    p.add_argument("--official-api", choices=["anthropic", "openai", "responses", "gemini"], default=None)
     p.add_argument("--iq", action=argparse.BooleanOptionalAction, default=True,
                    help="跑 ccfp iq 降智 / 思考强度检测（默认开；--no-iq 关）")
     p.add_argument("--iq-level", choices=["quick", "standard", "full"], default=None,
