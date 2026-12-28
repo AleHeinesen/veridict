@@ -86,6 +86,7 @@ Gemini 4 Neon uses the native Gemini protocol (`--api gemini`). Its official thi
 | `--audio` | off | ccfp probe experimental audio probe (requires `--api responses`) |
 | `--official-key` | — | Official key: runs the official probe baseline and an official iq baseline with the same seed |
 | `--official-base-url` / `--official-api` | same as target | Official endpoint; rarely needed |
+| `--official-model` | same as `--model` | Model id on the official endpoint; needed when the relay adds a suffix (e.g. `gemini-4-neon-max` → `gemini-4-neon`) |
 | `--iq` / `--no-iq` | on | Run ccfingerprint iq downgrade / reasoning-effort check |
 | `--iq-level` | standard | iq task set: `quick` (12) / `standard` (23) / `full` (46) |
 | `--iq-rounds` | 1 | Repeat the iq task set to catch intermittent downgrades |

@@ -86,6 +86,7 @@ Gemini 4 Neon 走 Gemini 原生协议（`--api gemini`），官方支持的 thin
 | `--audio` | off | ccfp probe 的实验性音频探针（需要 `--api responses`） |
 | `--official-key` | — | 官方 key：自动跑同题官方 probe 基线，并给 iq 跑同 seed 的官方基线 |
 | `--official-base-url` / `--official-api` | 同被检端点 | 官方端点地址 / 协议，一般不用填 |
+| `--official-model` | 同 `--model` | 官方 endpoint 的模型 id；中转站给模型加了后缀时用它（例如 `gemini-4-neon-max` → `gemini-4-neon`） |
 | `--iq` / `--no-iq` | 开 | 是否跑 ccfingerprint iq 降智 / 思考强度检测 |
 | `--iq-level` | standard | iq 题量：`quick`（12 题）/ `standard`（23）/ `full`（46） |
 | `--iq-rounds` | 1 | iq 重复轮数，抓间歇性降智 |

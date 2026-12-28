@@ -261,10 +261,11 @@ def run_ccfp(a, api, out_dir) -> dict:
 
     if a.official_key:
         off_api, off_base = official_target(a, api)
+        off_model = getattr(a, "official_model", None) or a.model
         base_rep = out_dir / "ccfp-official-baseline.json"
         cmd0 = [
             node, str(CCFP), "probe",
-            "--api", off_api, "--base-url", off_base, "--model", a.model,
+            "--api", off_api, "--base-url", off_base, "--model", off_model,
             "--api-key-env", "CCFP_OFFICIAL_KEY",
             "--report", str(base_rep),
             "--output", str(out_dir / "ccfp-official-verdict.md"),
@@ -312,15 +313,17 @@ def run_ccfp_iq(a, api, out_dir, *, baseline: Path | None = None,
 
     if official:
         api2, base_url = official_target(a, api)
+        model2 = getattr(a, "official_model", None) or a.model
         key_env = "CCFP_OFFICIAL_KEY"
         env_extra = {"CCFP_OFFICIAL_KEY": a.official_key}
     else:
         api2, base_url = api, a.base_url
+        model2 = a.model
         key_env = "CCFP_API_KEY"
         env_extra = {"CCFP_API_KEY": a.key}
 
     cmd = [node, str(CCFP), "iq",
-           "--api", api2, "--base-url", base_url, "--model", a.model,
+           "--api", api2, "--base-url", base_url, "--model", model2,
            "--api-key-env", key_env,
            "--level", a.iq_level,
            "--report", str(report),
@@ -712,6 +715,7 @@ def reparse(a) -> int:
     aa.runs = meta.get("runs", "?")
     aa.quick = meta.get("quick", False)
     aa.official_key = meta.get("official_key")
+    aa.official_model = meta.get("official_model")
     aa.iq = meta.get("iq", True)
     aa.iq_level = meta.get("iq_level") or ("quick" if aa.quick else "standard")
     aa.iq_rounds = meta.get("iq_rounds", 1)
@@ -765,6 +769,8 @@ def main() -> int:
     p.add_argument("--official-key", default=None, help="官方 key，用于 ccfp 官方 vs 渠道基线对比")
     p.add_argument("--official-base-url", default=None)
     p.add_argument("--official-api", choices=["anthropic", "openai", "responses", "gemini"], default=None)
+    p.add_argument("--official-model", default=None,
+                   help="官方 endpoint 的模型 id（默认同 --model；中转站加了 -max 等后缀时用它）")
     p.add_argument("--iq", action=argparse.BooleanOptionalAction, default=True,
                    help="跑 ccfp iq 降智 / 思考强度检测（默认开；--no-iq 关）")
     p.add_argument("--iq-level", choices=["quick", "standard", "full"], default=None,
@@ -839,6 +845,7 @@ def main() -> int:
         "reasoning_effort": a.reasoning_effort, "effort_check": a.effort_check,
         "audio": a.audio, "official_key": bool(a.official_key),
         "official_api": a.official_api, "official_base_url": a.official_base_url,
+        "official_model": a.official_model,
         "created_at": datetime.now().isoformat(timespec="seconds"),
     }, ensure_ascii=False, indent=2), encoding="utf-8")
 
